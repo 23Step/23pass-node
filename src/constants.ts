@@ -1,0 +1,31 @@
+export const PASS23_DEFAULT_AUTH_ORIGIN = 'https://auth.23pass.com.au';
+
+export const SESSION_COOKIE_NAME = '__Host-23pass_session';
+export const DEV_SESSION_COOKIE_NAME = '23pass_session';
+
+export const CALLBACK_PATH = '/__23pass/callback';
+export const CALLBACK_TOKEN_PARAM = 'pass_token';
+export const CALLBACK_NEXT_PARAM = 'next';
+
+export const DEFAULT_SESSION_TTL_DAYS = 30;
+export const MAX_SESSION_TTL_DAYS = 90;
+export const POLICY_SYNC_DEFAULT_INTERVAL_MS = 60_000;
+
+export const PASS23_HEADERS = {
+  VERIFIED: 'X-23Pass-Verified',
+  LANE: 'X-23Pass-Lane',
+  STRENGTH: 'X-23Pass-Strength',
+  COUNTRY: 'X-23Pass-Country',
+  DECISION: 'X-23Pass-Decision',
+  ROUTE: 'X-23Pass-Route',
+  MONITOR_WOULD_GATE: 'X-23Pass-Monitor-Would-Gate',
+  FAIL_OPEN: 'X-23Pass-Fail-Open',
+  FAIL_OPEN_REASON: 'X-23Pass-Fail-Open-Reason',
+  SECRET_KEY: 'X-23Pass-Secret-Key',
+  REQUEST_ID: 'X-23Pass-Request-Id',
+  CF_COUNTRY: 'X-23Pass-CF-Country',
+  CF_ASN: 'X-23Pass-CF-ASN',
+  DEV_COUNTRY: 'X-23Pass-Dev-Country',
+  DEV_ASN: 'X-23Pass-Dev-Asn',
+  DEV_BOT_CATEGORY: 'X-23Pass-Dev-Bot-Category',
+} as const;

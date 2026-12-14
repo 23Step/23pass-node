@@ -1,0 +1,681 @@
+import {
+  createLocalJWKSet,
+  jwtVerify,
+  errors as joseErrors,
+  type JWK,
+  type JSONWebKeySet,
+} from 'jose';
+import { ml_dsa65, ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
+import { normalizeHostname } from './route-matcher.js';
+import type { Pass23EdgeJwtClaims } from './types.js';
+
+export type { JWK, JSONWebKeySet } from 'jose';
+
+export type PqcSigningAlg = 'ML-DSA-87' | 'ML-DSA-65';
+export type ClassicalSigningAlg = 'Ed25519' | 'EdDSA' | 'ES256';
+export type SupportedSigningAlg = PqcSigningAlg | ClassicalSigningAlg;
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+export const PQC_SESSION_TOKEN_PREFIX = 'v2pqc.';
+const HKDF_SALT = encoder.encode('23pass-pqc-edge-session-v2');
+const AES_GCM_IV_BYTES = 12;
+
+const derivedKeyCache = new Map<string, CryptoKey>();
+
+export function toBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export function fromBase64Url(input: string): Uint8Array {
+  const padded =
+    input.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (input.length % 4)) % 4);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export function isPqcSigningAlg(alg: unknown): alg is PqcSigningAlg {
+  return alg === 'ML-DSA-87' || alg === 'ML-DSA-65';
+}
+
+export function isSupportedSigningAlg(alg: unknown): alg is SupportedSigningAlg {
+  return (
+    alg === 'ML-DSA-87' ||
+    alg === 'ML-DSA-65' ||
+    alg === 'Ed25519' ||
+    alg === 'EdDSA' ||
+    alg === 'ES256'
+  );
+}
+
+function getMlDsaVerifier(alg: PqcSigningAlg) {
+  return alg === 'ML-DSA-87' ? ml_dsa87 : ml_dsa65;
+}
+
+export interface CachedPqcPublicKey {
+  alg: PqcSigningAlg;
+  kid?: string;
+  publicKey: Uint8Array;
+}
+
+export interface LocalJwkResolver {
+  readonly joseResolver: ReturnType<typeof createLocalJWKSet> | null;
+  readonly pqcKeys: readonly CachedPqcPublicKey[];
+  readonly pqcKeysByKid: ReadonlyMap<string, CachedPqcPublicKey>;
+}
+
+function resolveMlDsaPublicKey(publicJwk: JWK): CachedPqcPublicKey | null {
+  if (publicJwk.kty !== 'AKP' || !isPqcSigningAlg(publicJwk.alg)) {
+    return null;
+  }
+  if (typeof publicJwk.pub !== 'string' || publicJwk.pub.length === 0) {
+    return null;
+  }
+  const verifier = getMlDsaVerifier(publicJwk.alg);
+  try {
+    const publicKey = fromBase64Url(publicJwk.pub);
+    if (publicKey.length !== verifier.lengths.publicKey) {
+      return null;
+    }
+    return {
+      alg: publicJwk.alg,
+      kid: publicJwk.kid,
+      publicKey,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Pre-builds a reusable local JWKS resolver supporting both RFC 9964 `ML-DSA-87` / `ML-DSA-65`
+ * (`kty: "AKP"`) and classical `Ed25519` / `EdDSA` / `ES256` keys.
+ */
+export function createCachedLocalJwkSet(jwks: JSONWebKeySet): LocalJwkResolver {
+  const classicalKeys: JWK[] = [];
+  const pqcKeys: CachedPqcPublicKey[] = [];
+  const pqcKeysByKid = new Map<string, CachedPqcPublicKey>();
+
+  for (const key of jwks.keys) {
+    if (key.kty === 'AKP' || isPqcSigningAlg(key.alg)) {
+      const parsed = resolveMlDsaPublicKey(key);
+      if (parsed) {
+        pqcKeys.push(parsed);
+        if (parsed.kid) {
+          pqcKeysByKid.set(parsed.kid, parsed);
+        }
+      }
+    } else {
+      classicalKeys.push(key);
+    }
+  }
+
+  return {
+    joseResolver: classicalKeys.length > 0 ? createLocalJWKSet({ keys: classicalKeys }) : null,
+    pqcKeys,
+    pqcKeysByKid,
+  };
+}
+
+function isLocalJwkResolver(val: JSONWebKeySet | LocalJwkResolver): val is LocalJwkResolver {
+  return typeof val === 'object' && val !== null && 'pqcKeys' in val && 'pqcKeysByKid' in val;
+}
+
+export type VerifyEdgeJwtErrorCode =
+  | 'malformed'
+  | 'expired'
+  | 'invalid_signature'
+  | 'invalid_audience'
+  | 'invalid_issuer'
+  | 'not_kyc_verified'
+  | 'invalid_claims';
+
+export type VerifyEdgeJwtResult =
+  | {
+      valid: true;
+      claims: Pass23EdgeJwtClaims;
+    }
+  | {
+      valid: false;
+      code: VerifyEdgeJwtErrorCode;
+      message: string;
+    };
+
+export interface VerifyEdgeJwtOptions {
+  expectedIssuer: string;
+  expectedAudience: string;
+  clockToleranceSeconds?: number;
+  /** When true, rejects classical Ed25519/EdDSA/ES256 tokens and requires ML-DSA-87 / ML-DSA-65. */
+  requirePqc?: boolean;
+}
+
+function validateClaims(
+  payload: Record<string, unknown>,
+  options: VerifyEdgeJwtOptions,
+): VerifyEdgeJwtResult {
+  const normalizedAudience = normalizeHostname(options.expectedAudience);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const tolerance = options.clockToleranceSeconds ?? 5;
+
+  if (typeof payload.exp !== 'number') {
+    return { valid: false, code: 'invalid_claims', message: 'JWT missing numeric exp claim' };
+  }
+  if (payload.exp + tolerance < nowSec) {
+    return { valid: false, code: 'expired', message: 'JWT has expired' };
+  }
+  if (typeof payload.nbf === 'number' && payload.nbf - tolerance > nowSec) {
+    return { valid: false, code: 'invalid_claims', message: 'JWT not yet valid (nbf)' };
+  }
+
+  if (payload.iss !== options.expectedIssuer) {
+    return { valid: false, code: 'invalid_issuer', message: 'JWT issuer mismatch' };
+  }
+
+  const aud = Array.isArray(payload.aud) ? payload.aud[0] : payload.aud;
+  if (typeof aud !== 'string' || aud !== normalizedAudience) {
+    return {
+      valid: false,
+      code: 'invalid_audience',
+      message: 'JWT audience does not match target tenant hostname',
+    };
+  }
+
+  if (payload.kyc_verified !== true) {
+    return {
+      valid: false,
+      code: 'not_kyc_verified',
+      message: 'JWT does not carry kyc_verified === true',
+    };
+  }
+
+  if (
+    payload.kyc_lane !== 'default_id_sms' &&
+    payload.kyc_lane !== 'default_id_bank' &&
+    payload.kyc_lane !== 'lite_sms' &&
+    payload.kyc_lane !== 'lite_bank' &&
+    payload.kyc_lane !== 'strong_id_sms_bank' &&
+    payload.kyc_lane !== 'domestic_fastpath' &&
+    payload.kyc_lane !== 'monitor_pass'
+  ) {
+    return {
+      valid: false,
+      code: 'invalid_claims',
+      message: 'JWT missing valid kyc_lane claim',
+    };
+  }
+
+  const parsedStrength =
+    payload.kyc_strength === 'lite' ||
+    payload.kyc_strength === 'standard' ||
+    payload.kyc_strength === 'strong'
+      ? payload.kyc_strength
+      : undefined;
+
+  if (
+    (payload.kyc_lane === 'lite_sms' || payload.kyc_lane === 'lite_bank') &&
+    parsedStrength &&
+    parsedStrength !== 'lite'
+  ) {
+    return {
+      valid: false,
+      code: 'invalid_claims',
+      message: `JWT ${payload.kyc_lane} lane cannot assert higher kyc_strength than lite`,
+    };
+  }
+
+  if (
+    typeof payload.sub !== 'string' ||
+    typeof payload.jti !== 'string' ||
+    typeof payload.iat !== 'number' ||
+    typeof payload.iss !== 'string'
+  ) {
+    return {
+      valid: false,
+      code: 'invalid_claims',
+      message: 'JWT missing required standard claims (sub, jti, exp, iat, iss)',
+    };
+  }
+
+  const parsedTokenUse =
+    payload.token_use === 'session' ||
+    payload.token_use === 'callback' ||
+    payload.token_use === 'sdk_action'
+      ? payload.token_use
+      : undefined;
+
+  return {
+    valid: true,
+    claims: {
+      iss: payload.iss,
+      sub: payload.sub,
+      aud,
+      exp: payload.exp,
+      iat: payload.iat,
+      jti: payload.jti,
+      kyc_verified: true,
+      kyc_lane: payload.kyc_lane,
+      kyc_strength:
+        parsedStrength ??
+        (payload.kyc_lane === 'lite_sms' || payload.kyc_lane === 'lite_bank'
+          ? 'lite'
+          : payload.kyc_lane === 'strong_id_sms_bank'
+            ? 'strong'
+            : undefined),
+      country: typeof payload.country === 'string' ? payload.country : 'AU',
+      ...(parsedTokenUse ? { token_use: parsedTokenUse } : {}),
+    },
+  };
+}
+
+/**
+ * Statelessly verifies a 23Pass Edge JWT against a public JWKS (or pre-built LocalJwkResolver).
+ * Strictly enforces algorithm allowlist (`ML-DSA-87`, `ML-DSA-65`, `Ed25519`, `EdDSA`, `ES256`),
+ * cryptographic signature, `exp`, `iss`, `aud` (domain-scoped anti-replay), and `kyc_verified === true`.
+ */
+export async function verifyEdgeJwt(
+  token: string,
+  jwksOrResolver: JSONWebKeySet | LocalJwkResolver,
+  options: VerifyEdgeJwtOptions,
+): Promise<VerifyEdgeJwtResult> {
+  if (!token) {
+    return { valid: false, code: 'malformed', message: 'Empty JWT' };
+  }
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    return { valid: false, code: 'malformed', message: 'JWT must have 3 segments' };
+  }
+
+  const [headerB64, payloadB64, sigB64] = parts;
+
+  let protectedHeader: Record<string, unknown>;
+  try {
+    protectedHeader = JSON.parse(decoder.decode(fromBase64Url(headerB64))) as Record<
+      string,
+      unknown
+    >;
+  } catch {
+    return { valid: false, code: 'malformed', message: 'Invalid JWT protected header' };
+  }
+
+  const alg = protectedHeader.alg;
+  if (!isSupportedSigningAlg(alg)) {
+    return {
+      valid: false,
+      code: 'invalid_signature',
+      message: `Unsupported JWT signing algorithm "${String(alg)}"`,
+    };
+  }
+
+  const resolver = isLocalJwkResolver(jwksOrResolver)
+    ? jwksOrResolver
+    : createCachedLocalJwkSet(jwksOrResolver);
+
+  if (isPqcSigningAlg(alg)) {
+    const kid = typeof protectedHeader.kid === 'string' ? protectedHeader.kid : undefined;
+    const candidates: CachedPqcPublicKey[] = [];
+
+    if (kid) {
+      const byKid = resolver.pqcKeysByKid.get(kid);
+      if (byKid && byKid.alg === alg) {
+        candidates.push(byKid);
+      }
+    } else {
+      for (const k of resolver.pqcKeys) {
+        if (k.alg === alg) candidates.push(k);
+      }
+    }
+
+    if (candidates.length === 0) {
+      return {
+        valid: false,
+        code: 'invalid_signature',
+        message: `No matching ${alg} public key found in JWKS`,
+      };
+    }
+
+    let sigBytes: Uint8Array;
+    try {
+      sigBytes = fromBase64Url(sigB64);
+    } catch {
+      return { valid: false, code: 'malformed', message: 'Invalid base64url signature' };
+    }
+
+    const verifier = getMlDsaVerifier(alg);
+    if (sigBytes.length !== verifier.lengths.signature) {
+      return {
+        valid: false,
+        code: 'invalid_signature',
+        message: `Invalid ${alg} signature length (got ${sigBytes.length}, expected ${verifier.lengths.signature})`,
+      };
+    }
+
+    const signingBytes = encoder.encode(`${headerB64}.${payloadB64}`);
+    let sigValid = false;
+    for (const candidate of candidates) {
+      if (verifier.verify(sigBytes, signingBytes, candidate.publicKey)) {
+        sigValid = true;
+        break;
+      }
+    }
+
+    if (!sigValid) {
+      return {
+        valid: false,
+        code: 'invalid_signature',
+        message: `${alg} post-quantum signature verification failed`,
+      };
+    }
+
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(decoder.decode(fromBase64Url(payloadB64))) as Record<string, unknown>;
+    } catch {
+      return { valid: false, code: 'malformed', message: 'Invalid JWT JSON payload' };
+    }
+
+    return validateClaims(payload, options);
+  }
+
+  if (options.requirePqc) {
+    return {
+      valid: false,
+      code: 'invalid_signature',
+      message: `Classical algorithm "${alg}" rejected: post-quantum ML-DSA signature required`,
+    };
+  }
+
+  if (!resolver.joseResolver) {
+    return {
+      valid: false,
+      code: 'invalid_signature',
+      message: `No matching classical ${alg} public key found in JWKS`,
+    };
+  }
+
+  const normalizedAudience = normalizeHostname(options.expectedAudience);
+
+  try {
+    const { payload } = await jwtVerify(token, resolver.joseResolver, {
+      algorithms: ['Ed25519', 'EdDSA', 'ES256'],
+      issuer: options.expectedIssuer,
+      audience: normalizedAudience,
+      clockTolerance: options.clockToleranceSeconds ?? 5,
+    });
+
+    return validateClaims(payload as Record<string, unknown>, options);
+  } catch (err) {
+    if (err instanceof joseErrors.JWTExpired) {
+      return { valid: false, code: 'expired', message: 'JWT has expired' };
+    }
+    if (err instanceof joseErrors.JWTClaimValidationFailed) {
+      if (err.claim === 'aud') {
+        return { valid: false, code: 'invalid_audience', message: err.message };
+      }
+      if (err.claim === 'iss') {
+        return { valid: false, code: 'invalid_issuer', message: err.message };
+      }
+      return { valid: false, code: 'invalid_claims', message: err.message };
+    }
+    if (
+      err instanceof joseErrors.JWSSignatureVerificationFailed ||
+      err instanceof joseErrors.JWKSNoMatchingKey
+    ) {
+      return { valid: false, code: 'invalid_signature', message: err.message };
+    }
+    return {
+      valid: false,
+      code: 'malformed',
+      message: err instanceof Error ? err.message : 'JWT verification failed',
+    };
+  }
+}
+
+export function isPqcSealedSessionToken(token: string): boolean {
+  return token.startsWith(PQC_SESSION_TOKEN_PREFIX);
+}
+
+async function deriveTenantAesKey(
+  masterSecret: string,
+  tenantHostname: string,
+): Promise<CryptoKey> {
+  const aud = normalizeHostname(tenantHostname);
+  const cacheKey = `${aud}\0${masterSecret}`;
+  const cached = derivedKeyCache.get(cacheKey);
+  if (cached) return cached;
+
+  const baseKey = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(masterSecret),
+    'HKDF',
+    false,
+    ['deriveKey'],
+  );
+
+  const aesKey = await crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: HKDF_SALT,
+      info: encoder.encode(`23pass:edge-session:v2:${aud}`),
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+
+  if (derivedKeyCache.size > 128) {
+    derivedKeyCache.clear();
+  }
+  derivedKeyCache.set(cacheKey, aesKey);
+  return aesKey;
+}
+
+function buildSessionAad(tenantHostname: string, issuer: string): Uint8Array<ArrayBuffer> {
+  return encoder.encode(
+    `v2pqc:${normalizeHostname(tenantHostname)}:${issuer}`,
+  ) as Uint8Array<ArrayBuffer>;
+}
+
+/**
+ * Seals verified Edge JWT claims into a compact (<400-byte) quantum-resistant
+ * AES-256-GCM cookie token bound to `(claims.aud, claims.iss)` via AEAD AAD.
+ */
+export async function sealEdgeSessionToken(
+  claims: Pass23EdgeJwtClaims,
+  masterSecret: string,
+): Promise<string> {
+  const aud = normalizeHostname(claims.aud);
+  const key = await deriveTenantAesKey(masterSecret, aud);
+  const iv = new Uint8Array(AES_GCM_IV_BYTES);
+  crypto.getRandomValues(iv);
+
+  const compactPayload: Record<string, unknown> = {
+    iss: claims.iss,
+    sub: claims.sub,
+    aud,
+    exp: claims.exp,
+    iat: claims.iat,
+    jti: claims.jti,
+    kyc_verified: true,
+    kyc_lane: claims.kyc_lane,
+    country: claims.country,
+  };
+  if (claims.kyc_strength) {
+    compactPayload.kyc_strength = claims.kyc_strength;
+  }
+
+  const plaintext = encoder.encode(JSON.stringify(compactPayload));
+  const aad = buildSessionAad(aud, claims.iss);
+
+  const ciphertext = new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv, additionalData: aad },
+      key,
+      plaintext,
+    ),
+  );
+
+  return `${PQC_SESSION_TOKEN_PREFIX}${toBase64Url(iv)}.${toBase64Url(ciphertext)}`;
+}
+
+/**
+ * Unseals and validates a compact `v2pqc.*` AES-256-GCM session cookie.
+ */
+export async function unsealEdgeSessionToken(
+  token: string,
+  masterSecret: string,
+  options: VerifyEdgeJwtOptions,
+): Promise<VerifyEdgeJwtResult> {
+  if (!isPqcSealedSessionToken(token)) {
+    return { valid: false, code: 'malformed', message: 'Not a v2pqc sealed session token' };
+  }
+
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1] || !parts[2]) {
+    return { valid: false, code: 'malformed', message: 'Malformed v2pqc session token' };
+  }
+
+  const normalizedAudience = normalizeHostname(options.expectedAudience);
+
+  let iv: Uint8Array;
+  let ciphertext: Uint8Array;
+  try {
+    iv = fromBase64Url(parts[1]);
+    ciphertext = fromBase64Url(parts[2]);
+  } catch {
+    return { valid: false, code: 'malformed', message: 'Invalid base64url in v2pqc token' };
+  }
+
+  if (iv.length !== AES_GCM_IV_BYTES || ciphertext.length < 17) {
+    return {
+      valid: false,
+      code: 'malformed',
+      message: 'Invalid IV or ciphertext length in v2pqc token',
+    };
+  }
+
+  let plaintext: ArrayBuffer;
+  try {
+    const key = await deriveTenantAesKey(masterSecret, normalizedAudience);
+    const aad = buildSessionAad(normalizedAudience, options.expectedIssuer);
+    plaintext = await crypto.subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv: iv as Uint8Array<ArrayBuffer>,
+        additionalData: aad,
+      },
+      key,
+      ciphertext as Uint8Array<ArrayBuffer>,
+    );
+  } catch {
+    return {
+      valid: false,
+      code: 'invalid_signature',
+      message: 'AES-256-GCM session authentication failed (tampered or wrong tenant/issuer)',
+    };
+  }
+
+  let payload: Record<string, unknown>;
+  try {
+    payload = JSON.parse(decoder.decode(plaintext)) as Record<string, unknown>;
+  } catch {
+    return { valid: false, code: 'malformed', message: 'Invalid JSON inside v2pqc session' };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const tolerance = options.clockToleranceSeconds ?? 5;
+
+  if (typeof payload.exp !== 'number' || payload.exp + tolerance < nowSec) {
+    return { valid: false, code: 'expired', message: 'Sealed PQC session has expired' };
+  }
+
+  if (payload.iss !== options.expectedIssuer) {
+    return { valid: false, code: 'invalid_issuer', message: 'Session issuer mismatch' };
+  }
+
+  if (payload.aud !== normalizedAudience) {
+    return { valid: false, code: 'invalid_audience', message: 'Session audience mismatch' };
+  }
+
+  if (payload.kyc_verified !== true) {
+    return {
+      valid: false,
+      code: 'not_kyc_verified',
+      message: 'Session missing kyc_verified === true',
+    };
+  }
+
+  if (
+    payload.kyc_lane !== 'default_id_sms' &&
+    payload.kyc_lane !== 'default_id_bank' &&
+    payload.kyc_lane !== 'lite_sms' &&
+    payload.kyc_lane !== 'lite_bank' &&
+    payload.kyc_lane !== 'strong_id_sms_bank'
+  ) {
+    return {
+      valid: false,
+      code: 'invalid_claims',
+      message: 'Session missing valid kyc_lane',
+    };
+  }
+
+  const parsedStrength =
+    payload.kyc_strength === 'lite' ||
+    payload.kyc_strength === 'standard' ||
+    payload.kyc_strength === 'strong'
+      ? payload.kyc_strength
+      : undefined;
+
+  if (
+    (payload.kyc_lane === 'lite_sms' || payload.kyc_lane === 'lite_bank') &&
+    parsedStrength &&
+    parsedStrength !== 'lite'
+  ) {
+    return {
+      valid: false,
+      code: 'invalid_claims',
+      message: `Session ${payload.kyc_lane} lane cannot assert higher kyc_strength than lite`,
+    };
+  }
+
+  if (
+    typeof payload.sub !== 'string' ||
+    typeof payload.jti !== 'string' ||
+    typeof payload.iat !== 'number'
+  ) {
+    return { valid: false, code: 'invalid_claims', message: 'Session missing required claims' };
+  }
+
+  return {
+    valid: true,
+    claims: {
+      iss: payload.iss,
+      sub: payload.sub,
+      aud: normalizedAudience,
+      exp: payload.exp,
+      iat: payload.iat,
+      jti: payload.jti,
+      kyc_verified: true,
+      kyc_lane: payload.kyc_lane,
+      kyc_strength:
+        parsedStrength ??
+        (payload.kyc_lane === 'lite_sms' || payload.kyc_lane === 'lite_bank'
+          ? 'lite'
+          : payload.kyc_lane === 'strong_id_sms_bank'
+            ? 'strong'
+            : undefined),
+      country: typeof payload.country === 'string' ? payload.country : 'AU',
+      token_use: 'session',
+    },
+  };
+}
