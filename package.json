@@ -1,6 +1,6 @@
 {
   "name": "@23pass/node",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Official 23Pass Route Guard Middleware & Action Widget Verifier for Express, Next.js, Hono, Cloudflare Workers/Pages, Fastify & Web Fetch — live Dashboard route sync with <0.1 ms local AES-256-GCM cookies and post-quantum ML-DSA-87 verification",
   "license": "MIT",
   "author": "23Pass <support@23pass.com.au>",

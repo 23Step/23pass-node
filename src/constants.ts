@@ -1,4 +1,6 @@
 export const PASS23_DEFAULT_AUTH_ORIGIN = 'https://auth.23pass.com.au';
+export const SDK_PACKAGE_NAME = '@23pass/node';
+export const SDK_PACKAGE_VERSION = '2.1.0';
 
 export const SESSION_COOKIE_NAME = '__Host-23pass_session';
 export const DEV_SESSION_COOKIE_NAME = '23pass_session';
@@ -22,6 +24,8 @@ export const PASS23_HEADERS = {
   FAIL_OPEN: 'X-23Pass-Fail-Open',
   FAIL_OPEN_REASON: 'X-23Pass-Fail-Open-Reason',
   SECRET_KEY: 'X-23Pass-Secret-Key',
+  SDK_CLIENT: 'X-23Pass-SDK',
+  PROBE: 'X-23Pass-Probe',
   REQUEST_ID: 'X-23Pass-Request-Id',
   CF_COUNTRY: 'X-23Pass-CF-Country',
   CF_ASN: 'X-23Pass-CF-ASN',

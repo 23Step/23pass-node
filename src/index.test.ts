@@ -7,6 +7,8 @@ import {
   createCloudflareWorkerHandler,
   createExpressMiddleware,
   createHonoMiddleware,
+  createProbeChallenge,
+  signProbeResponseProof,
   verifyPass23Token,
   type CloudflareExecutionContextLike,
   type CloudflareIncomingRequest,
@@ -971,6 +973,315 @@ describe('@23pass/node Route Guard Middleware & Action Widget Verifier', () => {
     if (vaultOk.action === 'allow') {
       expect(vaultOk.context.strength).toBe('strong');
       expect(vaultOk.context.lane).toBe('strong_id_sms_bank');
+    }
+  });
+
+  it('uses cached /24 & /48 Edge POST /api/v1/geo lookups to defeat header spoofing, catch AU VPNs on Vercel, and preserve 0-RTT on Cloudflare Workers', async () => {
+    const authOrigin = 'https://auth.23pass.com.au';
+    const geoToken = 'g1.eyJzayI6InBrX2xpdmVfZ2VvIn0.test-signature-123456';
+    const geoRequests: Array<{ prefix: string; auth: string | null }> = [];
+    let geoDown = false;
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url === `${authOrigin}/api/v1/policy`) {
+        return new Response(
+          JSON.stringify({
+            version: 1,
+            site_key: 'pk_live_edge_geo',
+            hostname: 'shop.example.com.au',
+            display_name: 'Edge Geo Shop',
+            status: 'active',
+            mode: 'enforce',
+            route_strategy: 'protect_listed',
+            protected_routes: [
+              { pattern: '/checkout/*', methods: ['GET'], gate_policy: 'foreign_only', unauth_action: 'redirect' },
+            ],
+            gate_policy: 'foreign_only',
+            min_identity_strength: 'standard',
+            session_ttl_days: 30,
+            block_au_vpns: true,
+            allow_verified_bots: true,
+            fail_open: false,
+            allowed_bot_categories: ['Search Engine Crawler'],
+            bypass_paths: ['/health'],
+            ip_allowlist: [],
+            auth_origin: authOrigin,
+            jwks: { keys: [] },
+            au_vpn_asns: [9009],
+            geo_token: geoToken,
+            updated_at: new Date().toISOString(),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json', ETag: '"geo-v1"' } },
+        );
+      }
+      if (url === `${authOrigin}/api/v1/geo`) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { prefix?: string };
+        const hdrs = new Headers(init?.headers);
+        geoRequests.push({ prefix: body.prefix ?? '', auth: hdrs.get('Authorization') });
+        if (geoDown) {
+          return new Response(JSON.stringify({ error: 'geo_db_unavailable' }), { status: 503 });
+        }
+        if (body.prefix === '1.128.42.0/24') {
+          return Response.json({ prefix: body.prefix, country: 'AU', asn: 1221, is_au_vpn: false, source: 'edge_geo_v1' });
+        }
+        if (body.prefix === '45.134.212.0/24') {
+          return Response.json({ prefix: body.prefix, country: 'AU', asn: 9009, is_au_vpn: true, source: 'edge_geo_v1' });
+        }
+        if (body.prefix === '8.8.8.0/24') {
+          return Response.json({ prefix: body.prefix, country: 'US', asn: 15169, is_au_vpn: false, source: 'edge_geo_v1' });
+        }
+        return Response.json({ prefix: body.prefix ?? '', country: 'XX', asn: null, is_au_vpn: false, source: 'edge_geo_v1' });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    const guard = new Pass23Guard({
+      siteKey: 'pk_live_edge_geo',
+      secretKey: 'sk_live_edge_geo_secret_1234',
+      authOrigin,
+      fetchImpl: fakeFetch,
+    });
+
+    // 1. Public unmatched route triggers ZERO /api/v1/geo calls
+    const pubRes = await guard.evaluateRequest(
+      new Request('https://shop.example.com.au/pricing', { headers: { Accept: 'text/html' } }),
+      { peerIp: '::ffff:8.8.8.8' },
+    );
+    expect(pubRes.action).toBe('allow');
+    expect(geoRequests).toHaveLength(0);
+
+    // 2. Bare origin attacker spoofing CF-IPCountry: AU + X-23Pass-CF-ASN: 1221 + CF-Connecting-IP: 1.128.42.19
+    // Real TCP peerIp (IPv4-mapped ::ffff:8.8.8.8) wins -> /api/v1/geo receives 8.8.8.0/24 (US) -> BLOCKED!
+    const spoofedRes = await guard.evaluateRequest(
+      new Request('https://shop.example.com.au/checkout/start', {
+        headers: {
+          'CF-IPCountry': 'AU',
+          'X-23Pass-CF-ASN': '1221',
+          'CF-Connecting-IP': '1.128.42.19',
+          Accept: 'text/html',
+        },
+      }),
+      { peerIp: '::ffff:8.8.8.8' },
+    );
+    expect(spoofedRes.action).toBe('respond');
+    if (spoofedRes.action === 'respond') {
+      expect(spoofedRes.response.status).toBe(302);
+      expect(spoofedRes.response.headers.get('Location')).toContain('country=US');
+    }
+    expect(geoRequests).toEqual([{ prefix: '8.8.8.0/24', auth: `Bearer ${geoToken}` }]);
+
+    // 3. Internal reverse proxy (private peerIp 10.0.0.5) with attacker-prepended X-Forwarded-For: 1.128.42.19, 8.8.8.9
+    // Rightmost public IP is 8.8.8.9 -> hits cached 8.8.8.0/24 with ZERO new /api/v1/geo calls -> BLOCKED!
+    const xffSpoofRes = await guard.evaluateRequest(
+      new Request('https://shop.example.com.au/checkout/start', {
+        headers: {
+          'X-Forwarded-For': '1.128.42.19, 8.8.8.9',
+          'CF-IPCountry': 'AU',
+          Accept: 'text/html',
+        },
+      }),
+      { peerIp: '10.0.0.5' },
+    );
+    expect(xffSpoofRes.action).toBe('respond');
+    expect(geoRequests).toHaveLength(1); // Cache hit on 8.8.8.0/24!
+
+    // 4. Genuine AU Telstra visitor on bare server (NO CDN headers) passes domestic_fastpath & caches /24
+    const auFirst = await guard.evaluateRequest(
+      new Request('https://shop.example.com.au/checkout/start', { headers: { Accept: 'text/html' } }),
+      { peerIp: '1.128.42.19' },
+    );
+    expect(auFirst.action).toBe('allow');
+    if (auFirst.action === 'allow') {
+      expect(auFirst.context.decision).toBe('domestic_fastpath');
+      expect(auFirst.context.asn).toBe(1221);
+    }
+    expect(geoRequests).toHaveLength(2);
+    expect(geoRequests[1]!.prefix).toBe('1.128.42.0/24');
+
+    // Different visitor on the same /24 subnet hits local LRU cache -> 0 new network calls!
+    const auSecond = await guard.evaluateRequest(
+      new Request('https://shop.example.com.au/checkout/start', { headers: { Accept: 'text/html' } }),
+      { peerIp: '1.128.42.201' },
+    );
+    expect(auSecond.action).toBe('allow');
+    expect(geoRequests).toHaveLength(2);
+
+    // 5. Native Cloudflare Worker (`request.cf`) pays 0 /api/v1/geo calls
+    const cfReq = new Request('https://shop.example.com.au/checkout/start', {
+      headers: { 'CF-Connecting-IP': '1.129.99.99', Accept: 'text/html' },
+    });
+    Object.defineProperty(cfReq, 'cf', { value: { country: 'AU', asn: 1221 }, configurable: true });
+    const cfRes = await guard.evaluateRequest(cfReq);
+    expect(cfRes.action).toBe('allow');
+    expect(geoRequests).toHaveLength(2);
+
+    // 6. Pinned Vercel CDN: skips /api/v1/geo for US, enriches missing ASN for AU -> catches NordVPN AS9009!
+    const vercelGuard = new Pass23Guard({
+      siteKey: 'pk_live_edge_geo',
+      secretKey: 'sk_live_edge_geo_secret_1234',
+      authOrigin,
+      trustedGeoProvider: 'vercel',
+      fetchImpl: fakeFetch,
+    });
+    const vercelUs = await vercelGuard.evaluateRequest(
+      new Request('https://shop.example.com.au/checkout/start', {
+        headers: {
+          'X-Vercel-IP-Country': 'US',
+          'X-Vercel-Forwarded-For': '9.9.9.9',
+          Accept: 'text/html',
+        },
+      }),
+    );
+    expect(vercelUs.action).toBe('respond');
+    expect(geoRequests).toHaveLength(2); // Zero /api/v1/geo calls for non-AU on pinned Vercel!
+
+    const vercelAuVpn = await vercelGuard.evaluateRequest(
+      new Request('https://shop.example.com.au/checkout/start', {
+        headers: {
+          'X-Vercel-IP-Country': 'AU',
+          'X-Vercel-Forwarded-For': '45.134.212.11',
+          Accept: 'text/html',
+        },
+      }),
+    );
+    expect(vercelAuVpn.action).toBe('respond');
+    if (vercelAuVpn.action === 'respond') {
+      expect(vercelAuVpn.response.status).toBe(302);
+      expect(vercelAuVpn.response.headers.get('Location')).toContain('reason=au_vpn');
+    }
+    expect(geoRequests).toHaveLength(3);
+    expect(geoRequests[2]!.prefix).toBe('45.134.212.0/24');
+
+    // 7. When /api/v1/geo is down (503) and fail_open is false, unpinned origin fails closed even with forged CF-IPCountry: AU
+    geoDown = true;
+    const outageRes = await guard.evaluateRequest(
+      new Request('https://shop.example.com.au/checkout/start', {
+        headers: { 'CF-IPCountry': 'AU', Accept: 'text/html' },
+      }),
+      { peerIp: '203.0.113.77' },
+    );
+    expect(outageRes.action).toBe('respond');
+    if (outageRes.action === 'respond') {
+      expect(outageRes.response.status).toBe(302);
+    }
+  });
+
+  it('answers valid HMAC-signed X-23Pass-Probe on /__23pass/callback (even in monitor mode or outage) and ignores forged probes', async () => {
+    const secretKey = 'sk_live_probe_secret_9876543210';
+    const siteKey = 'pk_live_probe_site_1234';
+    const authOrigin = 'https://auth.23pass.com.au';
+    let seenSdkHeader: string | null = null;
+
+    const guard = new Pass23Guard({
+      siteKey,
+      secretKey,
+      authOrigin,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url === `${authOrigin}/api/v1/policy`) {
+          const hdrs = new Headers(init?.headers);
+          seenSdkHeader = hdrs.get('X-23Pass-SDK');
+          return new Response(
+            JSON.stringify({
+              version: 1,
+              site_key: siteKey,
+              hostname: 'probe.example.com.au',
+              display_name: 'Probe Site',
+              status: 'active',
+              mode: 'monitor',
+              route_strategy: 'protect_listed',
+              protected_routes: [{ pattern: '/admin/*', methods: [], unauth_action: 'auto' }],
+              gate_policy: 'foreign_only',
+              min_identity_strength: 'standard',
+              session_ttl_days: 30,
+              block_au_vpns: true,
+              allow_verified_bots: true,
+              fail_open: false,
+              allowed_bot_categories: [],
+              bypass_paths: [],
+              ip_allowlist: [],
+              auth_origin: authOrigin,
+              jwks: { keys: [] },
+              au_vpn_asns: [9009],
+              updated_at: new Date().toISOString(),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json', ETag: '"probe-etag-1"' } },
+          );
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+
+    // 1. Forged / wrong-key probe falls through to normal callback 400 with zero leak
+    const forged = await createProbeChallenge('sk_live_wrong_key_000000000000');
+    const forgedRes = await guard.evaluateRequest(
+      new Request('https://probe.example.com.au/__23pass/callback', {
+        headers: { 'X-23Pass-Probe': forged.header },
+      }),
+    );
+    expect(forgedRes.action).toBe('respond');
+    if (forgedRes.action === 'respond') {
+      expect(forgedRes.response.status).toBe(400);
+      const body = (await forgedRes.response.json()) as { error?: string };
+      expect(body.error).toBe('Missing pass_token');
+    }
+    expect(seenSdkHeader).toBe('@23pass/node/2.1.0');
+
+    // 2. Valid signed probe succeeds with cryptographic proof even in monitor mode
+    const validChallenge = await createProbeChallenge(secretKey);
+    const probeRes = await guard.evaluateRequest(
+      new Request('https://probe.example.com.au/__23pass/callback', {
+        headers: { 'X-23Pass-Probe': validChallenge.header },
+      }),
+    );
+    expect(probeRes.action).toBe('respond');
+    if (probeRes.action === 'respond') {
+      expect(probeRes.response.status).toBe(200);
+      const body = (await probeRes.response.json()) as Record<string, unknown>;
+      expect(body.ok).toBe(true);
+      expect(body.sdk).toBe('@23pass/node');
+      expect(body.sdk_version).toBe('2.1.0');
+      expect(body.site_key).toBe(siteKey);
+      expect(body.mode).toBe('monitor');
+      expect(body.policy_etag).toBe('"probe-etag-1"');
+      expect(body.policy_synced).toBe(true);
+      expect(body.protected_routes_count).toBe(1);
+      const expectedProof = await signProbeResponseProof(
+        {
+          tsSec: validChallenge.tsSec,
+          nonce: validChallenge.nonce,
+          siteKey,
+          mode: 'monitor',
+          policyEtag: '"probe-etag-1"',
+        },
+        secretKey,
+      );
+      expect(body.proof).toBe(expectedProof);
+    }
+
+    // 3. Valid signed probe still works when policy endpoint is unreachable (diagnoses outbound firewall)
+    const offlineGuard = new Pass23Guard({
+      siteKey,
+      secretKey,
+      authOrigin,
+      fetchImpl: async () => {
+        throw new Error('ECONNREFUSED');
+      },
+    });
+    const offlineChallenge = await createProbeChallenge(secretKey);
+    const offlineRes = await offlineGuard.evaluateRequest(
+      new Request('https://probe.example.com.au/__23pass/callback', {
+        headers: { 'X-23Pass-Probe': offlineChallenge.header },
+      }),
+    );
+    expect(offlineRes.action).toBe('respond');
+    if (offlineRes.action === 'respond') {
+      expect(offlineRes.response.status).toBe(200);
+      const body = (await offlineRes.response.json()) as Record<string, unknown>;
+      expect(body.ok).toBe(true);
+      expect(body.policy_synced).toBe(false);
+      expect(body.status).toBe('policy_unavailable');
     }
   });
 });

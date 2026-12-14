@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.1.0 — 2026-12-14
+
+- Added privacy-preserving `/24` (IPv4) & `/48` (IPv6) edge regional & AU VPN subnet caching (`geo-ip.ts`) for bare origin servers and non-Cloudflare CDNs (`trustedGeoProvider: 'auto' | 'edge' | 'cloudflare' | 'vercel' | 'cloudfront' | 'gcp' | 'none'`).
+- Added HMAC-SHA256 authenticated integration probe support (`X-23Pass-Probe` on `GET /__23pass/callback`) so the 23Pass Dashboard Status tab can cryptographically verify live middleware wiring with zero public fingerprinting.
+- Added `X-23Pass-SDK` client header on `GET /api/v1/policy` syncs for live Dashboard Status telemetry.
+
 ## 2.0.0 — 2026-12-14
 
 - Initial open-source release of `@23pass/node` (MIT License).

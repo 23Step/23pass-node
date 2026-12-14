@@ -61,7 +61,19 @@ export interface SdkPolicySnapshot {
     keys: Array<Record<string, unknown>>;
   };
   au_vpn_asns: number[];
+  /** Stateless HMAC token minted by `GET /api/v1/policy` for Cloudflare Edge `POST /api/v1/geo` lookups. */
+  geo_token?: string;
   updated_at: string;
+}
+
+export interface SdkGeoLookupResponse {
+  prefix: string;
+  country: string;
+  asn: number | null;
+  is_au_vpn: boolean;
+  is_private?: boolean;
+  source?: string;
+  db_updated_at?: string;
 }
 
 export interface SdkVerifyTokenResponse {
@@ -234,6 +246,13 @@ export function parseSdkPolicySnapshot(raw: unknown): SdkPolicySnapshot | null {
     auVpnAsns = raw.au_vpn_asns;
   }
 
+  let geoToken: string | undefined;
+  if (raw.geo_token !== undefined) {
+    if (typeof raw.geo_token === 'string' && raw.geo_token.trim().length >= 16) {
+      geoToken = raw.geo_token.trim();
+    }
+  }
+
   if (typeof raw.updated_at !== 'string') return null;
 
   return {
@@ -258,6 +277,7 @@ export function parseSdkPolicySnapshot(raw: unknown): SdkPolicySnapshot | null {
     ...(isRecord(raw.entitlements) ? { entitlements: raw.entitlements } : {}),
     jwks: { keys: jwkKeys },
     au_vpn_asns: auVpnAsns,
+    ...(geoToken ? { geo_token: geoToken } : {}),
     updated_at: raw.updated_at,
   };
 }

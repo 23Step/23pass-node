@@ -1,8 +1,11 @@
 import {
   createCachedLocalJwkSet,
+  createProbeChallenge,
   sealEdgeSessionToken,
+  signProbeResponseProof,
   unsealEdgeSessionToken,
   verifyEdgeJwt,
+  verifyProbeChallenge,
   type JSONWebKeySet,
   type LocalJwkResolver,
 } from './crypto.js';
@@ -15,6 +18,8 @@ import {
   PASS23_DEFAULT_AUTH_ORIGIN,
   PASS23_HEADERS,
   POLICY_SYNC_DEFAULT_INTERVAL_MS,
+  SDK_PACKAGE_NAME,
+  SDK_PACKAGE_VERSION,
   SESSION_COOKIE_NAME,
 } from './constants.js';
 import {
@@ -31,12 +36,24 @@ import {
   satisfiesIdentityStrength,
 } from './route-matcher.js';
 import {
+  DEFAULT_GEO_CACHE_MAX_ENTRIES,
+  DEFAULT_GEO_CACHE_TTL_MS,
+  DEFAULT_GEO_LOOKUP_TIMEOUT_MS,
+  EdgeGeoLruCache,
+  normalizeIpToGeoPrefix,
+  resolveTrustedClientIp,
+  type EdgeGeoCacheEntry,
+  type NormalizedClientIp,
+  type TrustedGeoProvider,
+} from './geo-ip.js';
+import {
   parseSdkPolicySnapshot,
   type GatePolicy,
   type KycStrength,
   type Pass23EdgeJwtClaims,
   type ProtectedRouteRule,
   type RouteStrategy,
+  type SdkGeoLookupResponse,
   type SdkPolicySnapshot,
   type SdkVerifyTokenResponse,
   type TenantMode,
@@ -56,10 +73,13 @@ export {
 export {
   PQC_SESSION_TOKEN_PREFIX,
   createCachedLocalJwkSet,
+  createProbeChallenge,
   isPqcSealedSessionToken,
   sealEdgeSessionToken,
+  signProbeResponseProof,
   unsealEdgeSessionToken,
   verifyEdgeJwt,
+  verifyProbeChallenge,
   type CachedPqcPublicKey,
   type JWK,
   type JSONWebKeySet,
@@ -86,6 +106,17 @@ export {
   type CompiledRouteMatcher,
 } from './route-matcher.js';
 export {
+  DEFAULT_GEO_CACHE_MAX_ENTRIES,
+  DEFAULT_GEO_CACHE_TTL_MS,
+  DEFAULT_GEO_LOOKUP_TIMEOUT_MS,
+  EdgeGeoLruCache,
+  normalizeIpToGeoPrefix,
+  resolveTrustedClientIp,
+  type EdgeGeoCacheEntry,
+  type NormalizedClientIp,
+  type TrustedGeoProvider,
+} from './geo-ip.js';
+export {
   parseSdkPolicySnapshot,
   type GatePolicy,
   type HttpMethod,
@@ -94,6 +125,7 @@ export {
   type Pass23EdgeJwtClaims,
   type ProtectedRouteRule,
   type RouteStrategy,
+  type SdkGeoLookupResponse,
   type SdkPolicySnapshot,
   type SdkVerificationLane,
   type SdkVerifyTokenResponse,
@@ -155,9 +187,13 @@ export interface Pass23EvaluateOptions {
    * hostname are safely honored so reverse-proxied Hono/Fetch apps preserve `return_to`.
    */
   trustForwardedHost?: boolean;
+  /**
+   * Authoritative TCP socket peer IP (e.g. Express `req.socket.remoteAddress`, ASGI `scope.client[0]`).
+   * Used by 23Pass Edge `/api/v1/geo` and `ip_allowlist` to prevent client-spoofed IP headers on
+   * unpinned origins.
+   */
+  peerIp?: string;
 }
-
-export type TrustedGeoProvider = 'auto' | 'cloudflare' | 'vercel' | 'cloudfront' | 'gcp' | 'none';
 
 export interface Pass23MiddlewareConfig {
   /** Publishable Site Key (`pk_live_...`). */
@@ -185,11 +221,25 @@ export interface Pass23MiddlewareConfig {
   /** Trust `X-Forwarded-Host` and `X-Forwarded-Proto` when running behind a reverse proxy. */
   trustForwardedHost?: boolean;
   /**
-   * Pin which upstream CDN/platform geo headers are trusted (`'cloudflare' | 'vercel' | 'cloudfront' | 'gcp' | 'none'`).
-   * Defaults to `'auto'`, which trusts native `request.cf` on Cloudflare Workers and fails closed if
-   * multiple CDN country headers disagree (preventing cross-CDN `CF-IPCountry: AU` header spoofing).
+   * Pin which upstream CDN/platform geo headers are trusted:
+   * - `'auto'` (default): trusts native `request.cf` on Cloudflare Workers; on non-Worker servers
+   *   with a live `geo_token` and public client IP, verifies country + ASN via cached 23Pass Edge
+   *   `POST /api/v1/geo` (defeating forged `CF-IPCountry: AU` headers); fails closed on header conflicts.
+   * - `'edge'`: ignores all client/CDN geo headers and resolves country + ASN exclusively via
+   *   cached 23Pass Edge `POST /api/v1/geo` (ideal for Railway, Render, Fly.io, EC2, bare VPS).
+   * - `'cloudflare' | 'vercel' | 'cloudfront' | 'gcp'`: trusts that CDN's country header and
+   *   automatically enriches missing AU VPN ASNs via cached `POST /api/v1/geo` when `block_au_vpns` is on.
+   * - `'none'`: ignores all geo headers and skips edge geo lookups.
    */
   trustedGeoProvider?: TrustedGeoProvider;
+  /** Enable/disable cached Cloudflare-edge `POST /api/v1/geo` lookups (default `true` when policy includes `geo_token`). */
+  geoLookup?: boolean;
+  /** Timeout in ms for `POST /api/v1/geo` edge lookups (default `800`). */
+  geoLookupTimeoutMs?: number;
+  /** Local LRU cache TTL in ms for `/24` & `/48` edge geo results (default 15 minutes). */
+  geoCacheTtlMs?: number;
+  /** Maximum cached `/24` & `/48` subnet entries in memory (default `4096`). */
+  geoCacheMaxEntries?: number;
   /** Optional custom fetch implementation (handy for testing). */
   fetchImpl?: typeof fetch;
 }
@@ -356,13 +406,17 @@ function extractClientGeo(
   request: CloudflareIncomingRequest,
   allowDevHeaders: boolean,
   trustedGeoProvider: TrustedGeoProvider = 'auto',
+  peerIp?: string,
 ): {
   country: string;
   asn: number | null;
   asns: number[];
   geoConflict: boolean;
   clientIp: string | null;
+  clientIpInfo: NormalizedClientIp | null;
   verifiedBotCategory: string | null;
+  hasNativeCf: boolean;
+  usedDevHeader: boolean;
 } {
   const headers = request.headers;
   const cf = request.cf;
@@ -377,10 +431,12 @@ function extractClientGeo(
 
   let country = 'XX';
   let geoConflict = false;
+  const usedDevHeader = Boolean(devCountry);
+  const hasNativeCf = Boolean(nativeCfCountry);
 
   if (devCountry) {
     country = devCountry;
-  } else if (trustedGeoProvider === 'none') {
+  } else if (trustedGeoProvider === 'none' || trustedGeoProvider === 'edge') {
     country = 'XX';
   } else if (nativeCfCountry) {
     country = nativeCfCountry;
@@ -436,7 +492,7 @@ function extractClientGeo(
 
   if (devAsn !== null) {
     pushAsn(devAsn);
-  } else if (trustedGeoProvider === 'none') {
+  } else if (trustedGeoProvider === 'none' || trustedGeoProvider === 'edge') {
     // Untrusted headers ignored
   } else if (nativeCfAsn !== null) {
     pushAsn(nativeCfAsn);
@@ -461,13 +517,20 @@ function extractClientGeo(
     typeof cf?.verifiedBotCategory === 'string' ? cf.verifiedBotCategory.trim() : '';
   const verifiedBotCategory = devBotCategory || cfBotCategory || null;
 
-  const clientIp =
-    headers.get('CF-Connecting-IP')?.trim() ||
-    headers.get('X-Real-IP')?.trim() ||
-    headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ||
-    null;
+  const clientIpInfo = resolveTrustedClientIp(headers, peerIp, trustedGeoProvider, hasNativeCf);
+  const clientIp = clientIpInfo?.normalizedIp ?? null;
 
-  return { country, asn, asns, geoConflict, clientIp, verifiedBotCategory };
+  return {
+    country,
+    asn,
+    asns,
+    geoConflict,
+    clientIp,
+    clientIpInfo,
+    verifiedBotCategory,
+    hasNativeCf,
+    usedDevHeader: usedDevHeader || devAsn !== null,
+  };
 }
 
 function buildSnapshotFromFallback(
@@ -585,6 +648,8 @@ export class Pass23Guard {
   private readonly fetchImpl: typeof fetch;
   private readonly syncIntervalMs: number;
   private readonly fetchTimeoutMs: number;
+  private readonly geoLookupTimeoutMs: number;
+  private readonly geoCache: EdgeGeoLruCache;
   private compiled: CompiledPolicyState | null = null;
   private inflightSync: Promise<CompiledPolicyState | null> | null = null;
   private readonly consumedJtis = new Map<string, number>();
@@ -596,6 +661,11 @@ export class Pass23Guard {
     this.fetchImpl = config.fetchImpl ?? fetch;
     this.syncIntervalMs = config.policySyncIntervalMs ?? POLICY_SYNC_DEFAULT_INTERVAL_MS;
     this.fetchTimeoutMs = config.policyFetchTimeoutMs ?? 2000;
+    this.geoLookupTimeoutMs = config.geoLookupTimeoutMs ?? DEFAULT_GEO_LOOKUP_TIMEOUT_MS;
+    this.geoCache = new EdgeGeoLruCache({
+      ttlMs: config.geoCacheTtlMs ?? DEFAULT_GEO_CACHE_TTL_MS,
+      maxEntries: config.geoCacheMaxEntries ?? DEFAULT_GEO_CACHE_MAX_ENTRIES,
+    });
 
     if (config.fallbackPolicy) {
       this.compiled = compilePolicy(
@@ -642,6 +712,7 @@ export class Pass23Guard {
         const headers: Record<string, string> = {
           Authorization: `Bearer ${this.config.secretKey}`,
           Accept: 'application/json',
+          [PASS23_HEADERS.SDK_CLIENT]: `${SDK_PACKAGE_NAME}/${SDK_PACKAGE_VERSION}`,
         };
         if (this.compiled?.etag) {
           headers['If-None-Match'] = this.compiled.etag;
@@ -677,6 +748,53 @@ export class Pass23Guard {
     return this.inflightSync;
   }
 
+  private async lookupEdgeGeo(
+    prefix: string,
+    policy: CompiledPolicyState,
+    waitUntil?: (promise: Promise<unknown>) => void,
+  ): Promise<EdgeGeoCacheEntry | null> {
+    const geoToken = policy.snapshot.geo_token;
+    if (!geoToken) return null;
+
+    return this.geoCache.getOrLoad(prefix, async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.geoLookupTimeoutMs);
+      try {
+        const origin = normalizeOrigin(policy.snapshot.auth_origin || this.authOrigin);
+        const res = await this.fetchImpl(`${origin}/api/v1/geo`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${geoToken}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({ prefix }),
+          signal: controller.signal,
+        });
+        if (res.status === 401 && !this.config.localOnly) {
+          // Geo token rotated or expired — trigger background policy refresh
+          const refresh = this.syncPolicy(true).catch(() => this.compiled);
+          if (waitUntil) waitUntil(refresh);
+          else void refresh;
+          return null;
+        }
+        if (!res.ok) {
+          return null;
+        }
+        const payload = (await res.json().catch(() => null)) as SdkGeoLookupResponse | null;
+        if (!payload || typeof payload !== 'object') return null;
+        const country = readValidIsoCountry(payload.country) ?? 'XX';
+        const asn = parsePositiveInt(payload.asn);
+        const isAuVpn = payload.is_au_vpn === true;
+        return { country, asn, isAuVpn };
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+  }
+
   private async ensurePolicy(
     waitUntil?: (promise: Promise<unknown>) => void,
   ): Promise<CompiledPolicyState | null> {
@@ -694,6 +812,58 @@ export class Pass23Guard {
       return this.compiled;
     }
     return this.syncPolicy(true);
+  }
+
+  private async handleSignedProbe(
+    request: Request,
+    policy: CompiledPolicyState | null,
+  ): Promise<Response | null> {
+    const probeHeader = request.headers.get(PASS23_HEADERS.PROBE);
+    if (!probeHeader) return null;
+    const verified = await verifyProbeChallenge(probeHeader, this.config.secretKey);
+    if (!verified.valid) return null;
+
+    const snap = policy?.snapshot ?? null;
+    const mode = snap ? snap.mode : 'unknown';
+    const policyEtag = policy?.etag ?? '';
+    const proof = await signProbeResponseProof(
+      {
+        tsSec: verified.tsSec,
+        nonce: verified.nonce,
+        siteKey: this.config.siteKey,
+        mode,
+        policyEtag,
+      },
+      this.config.secretKey,
+    );
+
+    return Response.json(
+      {
+        ok: true,
+        probe_version: 1,
+        nonce: verified.nonce,
+        sdk: SDK_PACKAGE_NAME,
+        sdk_version: SDK_PACKAGE_VERSION,
+        site_key: this.config.siteKey,
+        hostname: snap?.hostname ?? '',
+        status: snap ? snap.status : 'policy_unavailable',
+        mode,
+        route_strategy: snap?.route_strategy ?? null,
+        protected_routes_count: snap?.protected_routes.length ?? 0,
+        gate_policy: snap?.gate_policy ?? null,
+        policy_etag: policy?.etag ?? null,
+        policy_synced: Boolean(policy && policy.fetchedAtMs > 0),
+        local_only: Boolean(this.config.localOnly),
+        trusted_geo_provider: this.config.trustedGeoProvider ?? 'auto',
+        geo_lookup_enabled:
+          this.config.geoLookup !== false && !this.config.localOnly && Boolean(snap?.geo_token),
+        proof,
+      },
+      {
+        status: 200,
+        headers: { 'Cache-Control': 'no-store' },
+      },
+    );
   }
 
   private async handleCallback(
@@ -850,17 +1020,24 @@ export class Pass23Guard {
     const effectiveFailOpen = this.config.failOpen ?? policy?.snapshot.fail_open ?? false;
     const allowDevHeaders =
       this.config.allowInsecureLocalCookie === true || isLocalHostname(rawUrl.host);
-    const geo = extractClientGeo(
-      request,
-      allowDevHeaders,
-      this.config.trustedGeoProvider ?? 'auto',
-    );
+    const trustedGeoProvider: TrustedGeoProvider = this.config.trustedGeoProvider ?? 'auto';
+    const geo = extractClientGeo(request, allowDevHeaders, trustedGeoProvider, options?.peerIp);
     const trustForwardedHost = options?.trustForwardedHost ?? this.config.trustForwardedHost ?? false;
     const url = resolveEffectiveRequestUrl(
       request,
       policy?.snapshot.hostname ?? null,
       trustForwardedHost,
     );
+    const canonicalPath = canonicalizePathname(url.pathname);
+
+    // 0. Authenticated 23Pass integration probe (`GET /__23pass/callback` + signed `X-23Pass-Probe`).
+    // Unauthenticated or invalid probes silently fall through with zero public fingerprinting.
+    if (method === 'GET' && canonicalPath === CALLBACK_PATH) {
+      const probeRes = await this.handleSignedProbe(request, policy);
+      if (probeRes) {
+        return { action: 'respond', response: probeRes };
+      }
+    }
 
     if (!policy) {
       if (effectiveFailOpen) {
@@ -901,15 +1078,14 @@ export class Pass23Guard {
     }
 
     // 1. Dedicated callback handoff (`/__23pass/callback`)
-    if (url.pathname === CALLBACK_PATH) {
+    if (canonicalPath === CALLBACK_PATH) {
       return {
         action: 'respond',
         response: await this.handleCallback(request, url, policy),
       };
     }
 
-    // 2. Canonicalize pathname & check selective route match
-    const canonicalPath = canonicalizePathname(url.pathname);
+    // 2. Check selective route match
     let matchedRule: ProtectedRouteRule | null = null;
     if (snap.route_strategy === 'protect_listed') {
       matchedRule = policy.routeMatcher.match(canonicalPath, method);
@@ -959,13 +1135,6 @@ export class Pass23Guard {
       matchedRule?.min_identity_strength ?? snap.min_identity_strength,
       'standard',
     );
-    const matchedVpnAsn =
-      geo.asns.find((candidate) => policy.auVpnAsns.has(candidate)) ?? null;
-    const effectiveAsn = matchedVpnAsn ?? geo.asn;
-    const isAuVpn =
-      geo.country === 'AU' &&
-      snap.block_au_vpns &&
-      matchedVpnAsn !== null;
 
     // 3b. Verified crawlers/bots allowlist (Cloudflare `request.cf.verifiedBotCategory`)
     // Only applies on `foreign_only` routes so `all_traffic` admin vaults stay strictly human-verified.
@@ -989,6 +1158,66 @@ export class Pass23Guard {
       };
     }
 
+    // 3c. Authoritative Cloudflare-edge `/api/v1/geo` lookup (cached locally by `/24` or `/48` prefix).
+    // Fires ONLY on matched protected routes when native `request.cf` is absent:
+    //  - `'edge'` or `'auto'` (unpinned origin): verifies country + ASN authoritatively, defeating
+    //    spoofed `CF-IPCountry: AU` / `X-23Pass-CF-ASN` headers on bare servers & proxies.
+    //  - Pinned CDN (`'cloudflare' | 'vercel' | 'cloudfront' | 'gcp'`): enriches missing ASN only
+    //    when CDN reports `AU` and `block_au_vpns` is enabled (non-AU traffic pays 0 lookups).
+    let resolvedCountry = geo.country;
+    let resolvedGeoConflict = geo.geoConflict;
+    const resolvedAsns = [...geo.asns];
+    let edgeIsAuVpn = false;
+
+    const isPinnedCdn =
+      trustedGeoProvider === 'cloudflare' ||
+      trustedGeoProvider === 'vercel' ||
+      trustedGeoProvider === 'cloudfront' ||
+      trustedGeoProvider === 'gcp';
+    const geoLookupEnabled =
+      this.config.geoLookup !== false && !this.config.localOnly && Boolean(snap.geo_token);
+    const publicPrefix =
+      geo.clientIpInfo && !geo.clientIpInfo.isPrivate ? geo.clientIpInfo.prefix : null;
+
+    const needsEdgeLookup =
+      geoLookupEnabled &&
+      !geo.usedDevHeader &&
+      !geo.hasNativeCf &&
+      trustedGeoProvider !== 'none' &&
+      publicPrefix !== null &&
+      (trustedGeoProvider === 'edge' ||
+        trustedGeoProvider === 'auto' ||
+        (isPinnedCdn &&
+          resolvedCountry === 'AU' &&
+          snap.block_au_vpns &&
+          resolvedAsns.length === 0));
+
+    if (needsEdgeLookup && publicPrefix) {
+      const edgeHit = await this.lookupEdgeGeo(publicPrefix, policy, options?.waitUntil);
+      if (edgeHit) {
+        if (trustedGeoProvider === 'edge' || trustedGeoProvider === 'auto') {
+          resolvedCountry = edgeHit.country;
+          resolvedGeoConflict = false;
+          resolvedAsns.length = 0;
+        }
+        if (edgeHit.asn !== null && !resolvedAsns.includes(edgeHit.asn)) {
+          resolvedAsns.push(edgeHit.asn);
+        }
+        edgeIsAuVpn = edgeHit.isAuVpn;
+      } else if (trustedGeoProvider === 'edge' || (trustedGeoProvider === 'auto' && !effectiveFailOpen)) {
+        // Fail closed when edge geo lookup is unavailable so spoofed client headers cannot grant fast-path
+        resolvedCountry = 'XX';
+      }
+    }
+
+    const matchedVpnAsn =
+      resolvedAsns.find((candidate) => policy.auVpnAsns.has(candidate)) ?? null;
+    const effectiveAsn = matchedVpnAsn ?? resolvedAsns[0] ?? null;
+    const isAuVpn =
+      resolvedCountry === 'AU' &&
+      snap.block_au_vpns &&
+      (edgeIsAuVpn || matchedVpnAsn !== null);
+
     // 4. Local <0.1 ms AES-256-GCM session cookie check (with instant geo-jump revocation!)
     const cookies = parseCookies(request.headers.get('Cookie'));
     const rawCookie = cookies.get(SESSION_COOKIE_NAME) ?? cookies.get(DEV_SESSION_COOKIE_NAME);
@@ -1002,7 +1231,7 @@ export class Pass23Guard {
         // Geo-jump defense: if an AU-verified cookie is replayed from a foreign IP, conflicting geo headers, or AU commercial VPN, revoke immediately!
         const jumpedToForeign =
           claims.country === 'AU' &&
-          (geo.geoConflict || (geo.country !== 'XX' && geo.country !== 'AU') || isAuVpn);
+          (resolvedGeoConflict || (resolvedCountry !== 'XX' && resolvedCountry !== 'AU') || isAuVpn);
         const claimStrength = inferClaimKycStrength(
           claims.kyc_strength,
           isInteractiveIdentityLane(claims.kyc_lane) ? claims.kyc_lane : 'default_id_sms',
@@ -1029,8 +1258,8 @@ export class Pass23Guard {
     // 5. Domestic Australian fast-path (`foreign_only` + clean AU residential IP)
     if (
       effectiveGatePolicy === 'foreign_only' &&
-      !geo.geoConflict &&
-      geo.country === 'AU' &&
+      !resolvedGeoConflict &&
+      resolvedCountry === 'AU' &&
       !isAuVpn
     ) {
       return {
@@ -1053,8 +1282,8 @@ export class Pass23Guard {
         context: {
           verified: false,
           decision: 'monitor_would_gate',
-          country: geo.country,
-          asn: geo.asn,
+          country: resolvedCountry,
+          asn: effectiveAsn,
           route: routeLabel,
         },
       };
@@ -1065,7 +1294,7 @@ export class Pass23Guard {
       return_to: url.toString(),
       site_key: snap.site_key,
     });
-    if (geo.country && geo.country !== 'XX') verifyParams.set('country', geo.country);
+    if (resolvedCountry && resolvedCountry !== 'XX') verifyParams.set('country', resolvedCountry);
     verifyParams.set(
       'reason',
       isAuVpn ? 'au_vpn' : effectiveGatePolicy === 'all_traffic' ? 'all_traffic' : 'foreign_ip',
@@ -1132,6 +1361,10 @@ function getOrCreateCachedGuard(
     config.allowInsecureLocalCookie ?? false,
     config.trustForwardedHost ?? false,
     config.trustedGeoProvider ?? 'auto',
+    config.geoLookup ?? true,
+    config.geoLookupTimeoutMs ?? null,
+    config.geoCacheTtlMs ?? null,
+    config.geoCacheMaxEntries ?? null,
     config.fallbackPolicy?.hostname ?? '',
   ]);
   const existing = cache.get(key);
@@ -1342,7 +1575,13 @@ export function createHonoMiddleware<Env = Record<string, unknown>>(
     } catch {
       // Hono's `c.executionCtx` getter throws in non-Workers runtimes (Node.js/Bun/Deno)
     }
-    const result = await guard.evaluateRequest(c.req.raw, { waitUntil });
+    const envIncoming = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)
+      ?.incoming;
+    const peerIp =
+      typeof envIncoming?.socket?.remoteAddress === 'string'
+        ? envIncoming.socket.remoteAddress
+        : undefined;
+    const result = await guard.evaluateRequest(c.req.raw, { waitUntil, peerIp });
     if (result.action === 'respond') {
       return result.response;
     }
@@ -1364,6 +1603,9 @@ export function createExpressMiddleware(config: Pass23MiddlewareConfig) {
       protocol?: string;
       headers: Record<string, string | string[] | undefined>;
       body?: unknown;
+      ip?: string;
+      socket?: { remoteAddress?: string };
+      connection?: { remoteAddress?: string };
       pass23?: Pass23RequestContext;
     },
     res: {
@@ -1393,7 +1635,8 @@ export function createExpressMiddleware(config: Pass23MiddlewareConfig) {
         headers,
         ...(body ? { body } : {}),
       });
-      const result = await guard.evaluateRequest(webReq);
+      const peerIp = req.socket?.remoteAddress ?? req.connection?.remoteAddress ?? req.ip;
+      const result = await guard.evaluateRequest(webReq, { peerIp });
       if (result.action === 'respond') {
         res.statusCode = result.response.status;
         result.response.headers.forEach((value, key) => {

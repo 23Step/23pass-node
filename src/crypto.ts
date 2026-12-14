@@ -679,3 +679,101 @@ export async function unsealEdgeSessionToken(
     },
   };
 }
+
+const PROBE_MAX_CLOCK_SKEW_SEC = 300;
+const PROBE_NONCE_RE = /^[A-Za-z0-9_-]{16,64}$/;
+
+async function importProbeHmacKey(secretKey: string): Promise<CryptoKey> {
+  return crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secretKey),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign', 'verify'],
+  );
+}
+
+/**
+ * Generates an authenticated `X-23Pass-Probe` header (`v1.<ts>.<nonce>.<hmac>`) using `secretKey`.
+ */
+export async function createProbeChallenge(
+  secretKey: string,
+  options?: { nowSec?: number; nonce?: string },
+): Promise<{ header: string; tsSec: number; nonce: string }> {
+  const tsSec = Math.floor(options?.nowSec ?? Date.now() / 1000);
+  let nonce = options?.nonce;
+  if (!nonce) {
+    const bytes = new Uint8Array(18);
+    crypto.getRandomValues(bytes);
+    nonce = toBase64Url(bytes);
+  }
+  const key = await importProbeHmacKey(secretKey);
+  const sig = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    encoder.encode(`23pass-probe:v1:req:${tsSec}:${nonce}`),
+  );
+  return {
+    header: `v1.${tsSec}.${nonce}.${toBase64Url(new Uint8Array(sig))}`,
+    tsSec,
+    nonce,
+  };
+}
+
+/**
+ * Verifies an incoming `X-23Pass-Probe` header in constant time (via Web Crypto HMAC verify).
+ * Unauthenticated or expired probes return `{ valid: false }` so middleware can silently fall through.
+ */
+export async function verifyProbeChallenge(
+  headerValue: string | null | undefined,
+  secretKey: string,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<{ valid: true; tsSec: number; nonce: string } | { valid: false }> {
+  if (!headerValue || !secretKey) return { valid: false };
+  const parts = headerValue.trim().split('.');
+  if (parts.length !== 4 || parts[0] !== 'v1') return { valid: false };
+  const tsRaw = parts[1]!;
+  const nonce = parts[2]!;
+  const sigRaw = parts[3]!;
+  if (!/^\d{9,12}$/.test(tsRaw) || !PROBE_NONCE_RE.test(nonce) || !/^[A-Za-z0-9_-]{32,64}$/.test(sigRaw)) {
+    return { valid: false };
+  }
+  const tsSec = Number.parseInt(tsRaw, 10);
+  if (!Number.isSafeInteger(tsSec) || Math.abs(nowSec - tsSec) > PROBE_MAX_CLOCK_SKEW_SEC) {
+    return { valid: false };
+  }
+  let sigBytes: Uint8Array;
+  try {
+    sigBytes = fromBase64Url(sigRaw);
+  } catch {
+    return { valid: false };
+  }
+  if (sigBytes.byteLength !== 32) return { valid: false };
+  const key = await importProbeHmacKey(secretKey);
+  const ok = await crypto.subtle.verify(
+    'HMAC',
+    key,
+    sigBytes as Uint8Array<ArrayBuffer>,
+    encoder.encode(`23pass-probe:v1:req:${tsSec}:${nonce}`),
+  );
+  if (!ok) return { valid: false };
+  return { valid: true, tsSec, nonce };
+}
+
+/**
+ * Signs the middleware integration probe proof bound to `(tsSec, nonce, siteKey, mode, policyEtag)`.
+ */
+export async function signProbeResponseProof(
+  input: { tsSec: number; nonce: string; siteKey: string; mode: string; policyEtag: string },
+  secretKey: string,
+): Promise<string> {
+  const key = await importProbeHmacKey(secretKey);
+  const sig = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    encoder.encode(
+      `23pass-probe:v1:res:${input.tsSec}:${input.nonce}:${input.siteKey}:${input.mode}:${input.policyEtag}`,
+    ),
+  );
+  return toBase64Url(new Uint8Array(sig));
+}
