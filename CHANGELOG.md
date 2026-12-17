@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.2.0 — 2026-12-17
+
+- Added **23Pass Login** (`"Continue with 23Pass"` OIDC + PKCE `S256`) helpers: `generatePass23PkcePair()`, `buildPass23LoginUrl()`, `createPass23LoginRequest()`, `exchangePass23LoginCode()`, `verifyPass23LoginIdToken()` (cached `RS256` JWKS with automatic key-rotation refresh), and `fetchPass23LoginUserInfo()`.
+- Migrated default `PASS23_DEFAULT_AUTH_ORIGIN` to `https://auth.23pass.com`.
+- Hardened local session cookies & callbacks: 256-bit keys, `v2pqc.` `AES-256-GCM` sealing, `requirePqc` enforcement, cookie login CSRF defense, dev-cookie gating, audience isolation, 120 s handoff TTL, geo-bound session cookies, scoped session revocation on full profile clear, and `0`-day action-only session TTL support.
+- Added configurable age checking (`16+` / `18+` / `21+` / custom + `+ID` verification & Passkey PRF SD-JWT scopes), 1-time admin break-glass access links, and `X-23Pass-Token` / `Authorization: Bearer` header token support.
+
 ## 2.1.0 — 2026-12-14
 
 - Added privacy-preserving `/24` (IPv4) & `/48` (IPv6) edge regional & AU VPN subnet caching (`geo-ip.ts`) for bare origin servers and non-Cloudflare CDNs (`trustedGeoProvider: 'auto' | 'edge' | 'cloudflare' | 'vercel' | 'cloudfront' | 'gcp' | 'none'`).

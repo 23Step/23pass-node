@@ -1,0 +1,529 @@
+import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from 'jose';
+import { PASS23_DEFAULT_AUTH_ORIGIN } from './constants.js';
+import { toBase64Url } from './crypto.js';
+import { normalizeKycStrength, satisfiesIdentityStrength } from './route-matcher.js';
+import type { KycStrength } from './types.js';
+
+export interface Pass23PkcePair {
+  /** High-entropy PKCE verifier — store in an httpOnly cookie/session and submit to `/oidc/token`. */
+  codeVerifier: string;
+  /** Base64url-encoded SHA-256 challenge (`S256`) sent to `/oidc/authorize`. */
+  codeChallenge: string;
+  codeChallengeMethod: 'S256';
+}
+
+export interface BuildPass23LoginUrlOptions {
+  /** 23Pass Login / OIDC Client ID (`p23oidc_...`) from `app.23pass.com.au/admin?tab=login`. */
+  clientId: string;
+  /** Registered callback URL (must match Allowed Redirect URIs exactly). */
+  redirectUri: string;
+  /** PKCE S256 `code_challenge` generated via `generatePass23PkcePair()`. */
+  codeChallenge: string;
+  /** Anti-CSRF state parameter verified on callback. */
+  state: string;
+  /** Optional OIDC nonce verified inside the signed `id_token`. */
+  nonce?: string;
+  /** OIDC scopes (defaults to `'openid profile pass23:assurance'`). */
+  scope?: string;
+  /** Optional minimum assurance floor (`'lite' | 'standard' | 'strong'`), sent as `acr_values`. */
+  minStrength?: KycStrength;
+  /** Optional OIDC `prompt` parameter (e.g. `'login'`). */
+  prompt?: string;
+  /** Optional override for the 23Pass issuer origin (defaults to `https://auth.23pass.com`). */
+  authOrigin?: string;
+}
+
+export interface CreatePass23LoginRequestOptions {
+  clientId: string;
+  redirectUri: string;
+  scope?: string;
+  minStrength?: KycStrength;
+  prompt?: string;
+  state?: string;
+  nonce?: string;
+  authOrigin?: string;
+}
+
+export interface Pass23LoginRequest extends Pass23PkcePair {
+  authorizeUrl: string;
+  issuer: string;
+  state: string;
+  nonce: string;
+}
+
+export interface Pass23LoginClaims {
+  /** Privacy-preserving pairwise user identifier scoped to your 23Pass organization. */
+  sub: string;
+  /** Canonical issuer origin (e.g. `https://auth.23pass.com`). */
+  iss: string;
+  /** Registered 23Pass Login OIDC Client ID. */
+  aud: string;
+  exp: number;
+  iat: number;
+  auth_time?: number;
+  nonce?: string;
+  acr?: string;
+  amr: string[];
+  kyc_verified: boolean;
+  kyc_strength: KycStrength;
+  kyc_lane: string;
+  country: string;
+  verified_factors: string[];
+}
+
+export interface Pass23LoginUserInfo {
+  sub: string;
+  kyc_verified: boolean;
+  kyc_strength: KycStrength;
+  kyc_lane: string;
+  country: string;
+  verified_factors: string[];
+  acr?: string;
+  amr: string[];
+}
+
+export interface VerifyPass23LoginIdTokenOptions {
+  /** Expected `aud` (your 23Pass Login Client ID, `p23oidc_...`). */
+  clientId: string;
+  /** Expected OIDC issuer origin (defaults to `https://auth.23pass.com`). */
+  authOrigin?: string;
+  /** Optional expected OIDC `nonce` to prevent replay attacks. */
+  expectedNonce?: string;
+  /** Optional minimum assurance tier (`'lite' | 'standard' | 'strong'`). */
+  minStrength?: KycStrength;
+  /** Optional pre-fetched RS256 OIDC JWKS (skips network fetch to `/.well-known/oidc-jwks.json`). */
+  jwks?: JSONWebKeySet;
+  /** Optional custom fetch implementation (for tests or proxies). */
+  fetchImpl?: typeof fetch;
+  /** Timeout in milliseconds for JWKS fetch (default 5000 ms). */
+  timeoutMs?: number;
+  /** Optional current timestamp override (for tests). */
+  currentDate?: Date;
+}
+
+export interface ExchangePass23LoginCodeOptions {
+  /** 23Pass Login Client ID (`p23oidc_...`). */
+  clientId: string;
+  /** Optional confidential Client Secret (`PASS23_CLIENT_SECRET`); omit for public PKCE clients. */
+  clientSecret?: string;
+  /** Single-use authorization `code` returned to your callback URL. */
+  code: string;
+  /** Exact registered `redirect_uri` used when starting the authorization flow. */
+  redirectUri: string;
+  /** PKCE `code_verifier` matching the `code_challenge` sent to `/oidc/authorize`. */
+  codeVerifier: string;
+  /** Optional expected OIDC `nonce` verified against the signed `id_token`. */
+  expectedNonce?: string;
+  /** Optional minimum assurance tier enforced against the verified `id_token`. */
+  minStrength?: KycStrength;
+  /** Optional issuer origin override (defaults to `https://auth.23pass.com`). */
+  authOrigin?: string;
+  /** Optional pre-fetched RS256 OIDC JWKS (skips network fetch). */
+  jwks?: JSONWebKeySet;
+  /** Optional custom fetch implementation. */
+  fetchImpl?: typeof fetch;
+  /** Request timeout in milliseconds (default 8000 ms). */
+  timeoutMs?: number;
+  /** Optional current timestamp override (for tests). */
+  currentDate?: Date;
+}
+
+export interface Pass23LoginTokenResult {
+  accessToken: string;
+  tokenType: string;
+  expiresIn: number;
+  idToken: string;
+  scope: string;
+  claims: Pass23LoginClaims;
+}
+
+export interface FetchPass23LoginUserInfoOptions {
+  accessToken: string;
+  authOrigin?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}
+
+const OIDC_JWKS_CACHE_TTL_MS = 5 * 60_000;
+const oidcJwksCache = new Map<
+  string,
+  { jwks: JSONWebKeySet; resolver: ReturnType<typeof createLocalJWKSet>; fetchedAt: number }
+>();
+
+function normalizeIssuer(raw?: string): string {
+  return (raw || PASS23_DEFAULT_AUTH_ORIGIN).trim().replace(/\/+$/, '');
+}
+
+function randomBase64Url(byteLength: number): string {
+  const bytes = new Uint8Array(byteLength);
+  globalThis.crypto.getRandomValues(bytes);
+  return toBase64Url(bytes);
+}
+
+function encodeBasicAuth(clientId: string, clientSecret: string): string {
+  const raw = `${clientId}:${clientSecret}`;
+  const bytes = new TextEncoder().encode(raw);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return `Basic ${btoa(binary)}`;
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  fetchImpl: typeof fetch,
+): Promise<Response> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    return await fetchImpl(url, {
+      ...init,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function getOidcJwksResolver(
+  issuer: string,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+  forceRefresh = false,
+): Promise<ReturnType<typeof createLocalJWKSet>> {
+  const now = Date.now();
+  const cached = oidcJwksCache.get(issuer);
+  if (!forceRefresh && cached && now - cached.fetchedAt < OIDC_JWKS_CACHE_TTL_MS) {
+    return cached.resolver;
+  }
+  const jwksUrl = `${issuer}/.well-known/oidc-jwks.json`;
+  const res = await fetchWithTimeout(
+    jwksUrl,
+    { method: 'GET', headers: { Accept: 'application/json' } },
+    timeoutMs,
+    fetchImpl,
+  );
+  if (!res.ok) {
+    throw new Error(`Failed to fetch 23Pass OIDC JWKS from ${jwksUrl} (HTTP ${res.status})`);
+  }
+  const jwks = (await res.json()) as JSONWebKeySet;
+  if (!jwks || !Array.isArray(jwks.keys)) {
+    throw new Error('23Pass OIDC JWKS response is malformed');
+  }
+  const resolver = createLocalJWKSet(jwks);
+  oidcJwksCache.set(issuer, { jwks, resolver, fetchedAt: now });
+  return resolver;
+}
+
+/** Clears the in-memory OIDC RS256 JWKS cache (useful in tests). */
+export function clearPass23LoginJwksCache(): void {
+  oidcJwksCache.clear();
+}
+
+/**
+ * Generates an RFC 7636 PKCE `S256` verifier/challenge pair using Web Crypto.
+ */
+export async function generatePass23PkcePair(): Promise<Pass23PkcePair> {
+  const codeVerifier = randomBase64Url(32);
+  const digest = await globalThis.crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(codeVerifier),
+  );
+  const codeChallenge = toBase64Url(new Uint8Array(digest));
+  return {
+    codeVerifier,
+    codeChallenge,
+    codeChallengeMethod: 'S256',
+  };
+}
+
+/**
+ * Builds a 23Pass Login (`"Continue with 23Pass"`) OIDC authorization URL with PKCE `S256`.
+ */
+export function buildPass23LoginUrl(options: BuildPass23LoginUrlOptions): string {
+  const clientId = options.clientId.trim();
+  const redirectUri = options.redirectUri.trim();
+  const codeChallenge = options.codeChallenge.trim();
+  const state = options.state.trim();
+  if (!clientId) throw new Error('23Pass Login requires a non-empty clientId');
+  if (!redirectUri) throw new Error('23Pass Login requires a non-empty redirectUri');
+  if (!codeChallenge) throw new Error('23Pass Login requires a non-empty PKCE S256 codeChallenge');
+  if (!state) throw new Error('23Pass Login requires a non-empty CSRF state');
+
+  const issuer = normalizeIssuer(options.authOrigin);
+  const url = new URL(`${issuer}/oidc/authorize`);
+  url.searchParams.set('response_type', 'code');
+  url.searchParams.set('client_id', clientId);
+  url.searchParams.set('redirect_uri', redirectUri);
+  const rawScope = (options.scope ?? 'openid profile pass23:assurance').trim() || 'openid';
+  const scopeTokens = rawScope.split(/\s+/).filter(Boolean);
+  if (!scopeTokens.includes('openid')) {
+    scopeTokens.unshift('openid');
+  }
+  url.searchParams.set('scope', scopeTokens.join(' '));
+  url.searchParams.set('code_challenge', codeChallenge);
+  url.searchParams.set('code_challenge_method', 'S256');
+  url.searchParams.set('state', state);
+  if (options.nonce?.trim()) {
+    url.searchParams.set('nonce', options.nonce.trim());
+  }
+  if (options.minStrength) {
+    url.searchParams.set('acr_values', `urn:23pass:strength:${options.minStrength}`);
+  }
+  if (options.prompt?.trim()) {
+    url.searchParams.set('prompt', options.prompt.trim());
+  }
+  return url.toString();
+}
+
+/**
+ * Generates PKCE `S256`, CSRF `state`, OIDC `nonce`, and a ready-to-redirect
+ * 23Pass Login authorization URL in one call.
+ */
+export async function createPass23LoginRequest(
+  options: CreatePass23LoginRequestOptions,
+): Promise<Pass23LoginRequest> {
+  const issuer = normalizeIssuer(options.authOrigin);
+  const pkce = await generatePass23PkcePair();
+  const state = options.state?.trim() || randomBase64Url(24);
+  const nonce = options.nonce?.trim() || randomBase64Url(24);
+  const authorizeUrl = buildPass23LoginUrl({
+    clientId: options.clientId,
+    redirectUri: options.redirectUri,
+    codeChallenge: pkce.codeChallenge,
+    state,
+    nonce,
+    scope: options.scope,
+    minStrength: options.minStrength,
+    prompt: options.prompt,
+    authOrigin: issuer,
+  });
+  return {
+    ...pkce,
+    authorizeUrl,
+    issuer,
+    state,
+    nonce,
+  };
+}
+
+/**
+ * Cryptographically verifies a 23Pass Login RS256 `id_token` against
+ * `/.well-known/oidc-jwks.json` and enforces issuer, audience, nonce, and minimum assurance strength.
+ */
+export async function verifyPass23LoginIdToken(
+  idToken: string,
+  options: VerifyPass23LoginIdTokenOptions,
+): Promise<Pass23LoginClaims> {
+  const token = idToken.trim();
+  const clientId = options.clientId.trim();
+  if (!token) throw new Error('23Pass Login id_token is required');
+  if (!clientId) throw new Error('23Pass Login clientId is required');
+
+  const issuer = normalizeIssuer(options.authOrigin);
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 5000;
+
+  const verifyWithResolver = async (resolver: ReturnType<typeof createLocalJWKSet>) =>
+    jwtVerify(token, resolver, {
+      algorithms: ['RS256'],
+      issuer,
+      audience: clientId,
+      ...(options.currentDate ? { currentDate: options.currentDate } : {}),
+    });
+
+  let verified;
+  if (options.jwks) {
+    verified = await verifyWithResolver(createLocalJWKSet(options.jwks));
+  } else {
+    const resolver = await getOidcJwksResolver(issuer, fetchImpl, timeoutMs, false);
+    try {
+      verified = await verifyWithResolver(resolver);
+    } catch (err) {
+      const code = (err as { code?: string } | null)?.code;
+      if (code === 'ERR_JWKS_NO_MATCHING_KEY') {
+        const freshResolver = await getOidcJwksResolver(issuer, fetchImpl, timeoutMs, true);
+        verified = await verifyWithResolver(freshResolver);
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  const payload = verified.payload as Record<string, unknown>;
+  const sub = typeof payload.sub === 'string' ? payload.sub.trim() : '';
+  if (!sub) {
+    throw new Error('23Pass Login id_token is missing a valid sub claim');
+  }
+  if (options.expectedNonce !== undefined) {
+    const actualNonce = typeof payload.nonce === 'string' ? payload.nonce : '';
+    if (!actualNonce || actualNonce !== options.expectedNonce) {
+      throw new Error('23Pass Login id_token nonce mismatch');
+    }
+  }
+  if (payload.kyc_verified !== true) {
+    throw new Error('23Pass Login id_token is not kyc_verified');
+  }
+
+  const kycStrength = normalizeKycStrength(
+    typeof payload.kyc_strength === 'string' ? payload.kyc_strength : undefined,
+    'lite',
+  );
+  if (options.minStrength && !satisfiesIdentityStrength(kycStrength, options.minStrength)) {
+    throw new Error(
+      `23Pass Login assurance strength "${kycStrength}" does not meet required "${options.minStrength}"`,
+    );
+  }
+
+  const aud = Array.isArray(payload.aud) ? String(payload.aud[0] ?? clientId) : String(payload.aud ?? clientId);
+  return {
+    sub,
+    iss: typeof payload.iss === 'string' ? payload.iss : issuer,
+    aud,
+    exp: typeof payload.exp === 'number' ? payload.exp : 0,
+    iat: typeof payload.iat === 'number' ? payload.iat : 0,
+    ...(typeof payload.auth_time === 'number' ? { auth_time: payload.auth_time } : {}),
+    ...(typeof payload.nonce === 'string' ? { nonce: payload.nonce } : {}),
+    ...(typeof payload.acr === 'string' ? { acr: payload.acr } : {}),
+    amr: Array.isArray(payload.amr) ? payload.amr.filter((x): x is string => typeof x === 'string') : [],
+    kyc_verified: true,
+    kyc_strength: kycStrength,
+    kyc_lane: typeof payload.kyc_lane === 'string' ? payload.kyc_lane : 'default_id_sms',
+    country: typeof payload.country === 'string' ? payload.country : 'AU',
+    verified_factors: Array.isArray(payload.verified_factors)
+      ? payload.verified_factors.filter((x): x is string => typeof x === 'string')
+      : [],
+  };
+}
+
+/**
+ * Exchanges a single-use 23Pass Login authorization code + PKCE `code_verifier` at
+ * `POST /oidc/token` and cryptographically verifies the returned `RS256` `id_token`.
+ */
+export async function exchangePass23LoginCode(
+  options: ExchangePass23LoginCodeOptions,
+): Promise<Pass23LoginTokenResult> {
+  const clientId = options.clientId.trim();
+  const code = options.code.trim();
+  const redirectUri = options.redirectUri.trim();
+  const codeVerifier = options.codeVerifier.trim();
+  if (!clientId) throw new Error('23Pass Login requires a non-empty clientId');
+  if (!code) throw new Error('23Pass Login requires a non-empty authorization code');
+  if (!redirectUri) throw new Error('23Pass Login requires a non-empty redirectUri');
+  if (!codeVerifier) throw new Error('23Pass Login requires a non-empty PKCE codeVerifier');
+
+  const issuer = normalizeIssuer(options.authOrigin);
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 8000;
+
+  const body = new URLSearchParams();
+  body.set('grant_type', 'authorization_code');
+  body.set('code', code);
+  body.set('redirect_uri', redirectUri);
+  body.set('code_verifier', codeVerifier);
+  body.set('client_id', clientId);
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/x-www-form-urlencoded',
+    Accept: 'application/json',
+  };
+  if (options.clientSecret?.trim()) {
+    headers.Authorization = encodeBasicAuth(clientId, options.clientSecret.trim());
+  }
+
+  const res = await fetchWithTimeout(
+    `${issuer}/oidc/token`,
+    {
+      method: 'POST',
+      headers,
+      body: body.toString(),
+    },
+    timeoutMs,
+    fetchImpl,
+  );
+  const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!res.ok) {
+    const errCode = typeof json?.error === 'string' ? json.error : `http_${res.status}`;
+    const errDesc =
+      typeof json?.error_description === 'string' ? json.error_description : `HTTP ${res.status}`;
+    throw new Error(`23Pass Login token exchange failed (${errCode}): ${errDesc}`);
+  }
+
+  const accessToken = typeof json?.access_token === 'string' ? json.access_token : '';
+  const idToken = typeof json?.id_token === 'string' ? json.id_token : '';
+  if (!accessToken || !idToken) {
+    throw new Error('23Pass Login token response is missing access_token or id_token');
+  }
+
+  const claims = await verifyPass23LoginIdToken(idToken, {
+    clientId,
+    authOrigin: issuer,
+    expectedNonce: options.expectedNonce,
+    minStrength: options.minStrength,
+    jwks: options.jwks,
+    fetchImpl,
+    timeoutMs,
+    currentDate: options.currentDate,
+  });
+
+  return {
+    accessToken,
+    tokenType: typeof json?.token_type === 'string' ? json.token_type : 'Bearer',
+    expiresIn: typeof json?.expires_in === 'number' ? json.expires_in : 3600,
+    idToken,
+    scope: typeof json?.scope === 'string' ? json.scope : 'openid',
+    claims,
+  };
+}
+
+/**
+ * Fetches verified user claims from `GET /oidc/userinfo` using a 23Pass Login Bearer access token.
+ */
+export async function fetchPass23LoginUserInfo(
+  options: FetchPass23LoginUserInfoOptions,
+): Promise<Pass23LoginUserInfo> {
+  const accessToken = options.accessToken.trim();
+  if (!accessToken) throw new Error('23Pass Login accessToken is required');
+
+  const issuer = normalizeIssuer(options.authOrigin);
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 5000;
+
+  const res = await fetchWithTimeout(
+    `${issuer}/oidc/userinfo`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: 'application/json',
+      },
+    },
+    timeoutMs,
+    fetchImpl,
+  );
+  const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!res.ok || !json || typeof json.sub !== 'string') {
+    const errDesc =
+      typeof json?.error_description === 'string' ? json.error_description : `HTTP ${res.status}`;
+    throw new Error(`23Pass Login userinfo request failed: ${errDesc}`);
+  }
+
+  return {
+    sub: json.sub,
+    kyc_verified: json.kyc_verified === true,
+    kyc_strength: normalizeKycStrength(
+      typeof json.kyc_strength === 'string' ? json.kyc_strength : undefined,
+      'lite',
+    ),
+    kyc_lane: typeof json.kyc_lane === 'string' ? json.kyc_lane : 'default_id_sms',
+    country: typeof json.country === 'string' ? json.country : 'AU',
+    verified_factors: Array.isArray(json.verified_factors)
+      ? json.verified_factors.filter((x): x is string => typeof x === 'string')
+      : [],
+    ...(typeof json.acr === 'string' ? { acr: json.acr } : {}),
+    amr: Array.isArray(json.amr) ? json.amr.filter((x): x is string => typeof x === 'string') : [],
+  };
+}

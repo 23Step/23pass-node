@@ -189,14 +189,6 @@ function validateClaims(
     };
   }
 
-  if (payload.kyc_verified !== true) {
-    return {
-      valid: false,
-      code: 'not_kyc_verified',
-      message: 'JWT does not carry kyc_verified === true',
-    };
-  }
-
   if (
     payload.kyc_lane !== 'default_id_sms' &&
     payload.kyc_lane !== 'default_id_bank' &&
@@ -204,7 +196,9 @@ function validateClaims(
     payload.kyc_lane !== 'lite_bank' &&
     payload.kyc_lane !== 'strong_id_sms_bank' &&
     payload.kyc_lane !== 'domestic_fastpath' &&
-    payload.kyc_lane !== 'monitor_pass'
+    payload.kyc_lane !== 'monitor_pass' &&
+    payload.kyc_lane !== 'break_glass_id' &&
+    payload.kyc_lane !== 'break_glass_unverified'
   ) {
     return {
       valid: false,
@@ -212,6 +206,68 @@ function validateClaims(
       message: 'JWT missing valid kyc_lane claim',
     };
   }
+
+  const isBreakGlassUnverified = payload.kyc_lane === 'break_glass_unverified';
+  const isBreakGlass = isBreakGlassUnverified || payload.kyc_lane === 'break_glass_id';
+
+  if (isBreakGlassUnverified) {
+    if (payload.kyc_verified !== false) {
+      return {
+        valid: false,
+        code: 'invalid_claims',
+        message: 'break_glass_unverified JWT must carry kyc_verified === false',
+      };
+    }
+  } else if (payload.kyc_verified !== true) {
+    return {
+      valid: false,
+      code: 'not_kyc_verified',
+      message: 'JWT does not carry kyc_verified === true',
+    };
+  }
+
+  const parsedSessionMaxAge =
+    typeof payload.session_max_age === 'number' &&
+    Number.isInteger(payload.session_max_age) &&
+    payload.session_max_age >= 60 &&
+    payload.session_max_age <= 86_400
+      ? payload.session_max_age
+      : undefined;
+
+  const parsedAllowedRoutes = Array.isArray(payload.allowed_routes)
+    ? payload.allowed_routes
+        .filter(
+          (r): r is string =>
+            typeof r === 'string' &&
+            r.trim().length > 0 &&
+            r.trim().length <= 256 &&
+            r.trim().startsWith('/'),
+        )
+        .map((r) => r.trim())
+        .slice(0, 12)
+    : undefined;
+
+  if (isBreakGlass) {
+    if (parsedSessionMaxAge === undefined) {
+      return {
+        valid: false,
+        code: 'invalid_claims',
+        message: 'Break-glass JWT requires valid session_max_age (60..86400 seconds)',
+      };
+    }
+    if (!parsedAllowedRoutes || parsedAllowedRoutes.length === 0) {
+      return {
+        valid: false,
+        code: 'invalid_claims',
+        message: 'Break-glass JWT requires non-empty allowed_routes',
+      };
+    }
+  }
+
+  const parsedBreakGlassCode =
+    typeof payload.break_glass_code === 'string' && payload.break_glass_code.trim().length > 0
+      ? payload.break_glass_code.trim().slice(0, 48)
+      : undefined;
 
   const parsedStrength =
     payload.kyc_strength === 'lite' ||
@@ -252,6 +308,16 @@ function validateClaims(
       ? payload.token_use
       : undefined;
 
+  const parsedScopes =
+    !isBreakGlassUnverified && Array.isArray(payload.scopes)
+      ? payload.scopes
+          .filter(
+            (s): s is string =>
+              typeof s === 'string' && /^[a-z0-9:_+-]{2,48}$/i.test(s.trim()),
+          )
+          .map((s) => s.trim())
+      : [];
+
   return {
     valid: true,
     claims: {
@@ -261,7 +327,7 @@ function validateClaims(
       exp: payload.exp,
       iat: payload.iat,
       jti: payload.jti,
-      kyc_verified: true,
+      kyc_verified: !isBreakGlassUnverified,
       kyc_lane: payload.kyc_lane,
       kyc_strength:
         parsedStrength ??
@@ -269,7 +335,15 @@ function validateClaims(
           ? 'lite'
           : payload.kyc_lane === 'strong_id_sms_bank'
             ? 'strong'
-            : undefined),
+            : payload.kyc_lane === 'break_glass_id'
+              ? 'standard'
+              : undefined),
+      ...(parsedScopes.length > 0 ? { scopes: parsedScopes } : {}),
+      ...(parsedSessionMaxAge !== undefined ? { session_max_age: parsedSessionMaxAge } : {}),
+      ...(parsedAllowedRoutes && parsedAllowedRoutes.length > 0
+        ? { allowed_routes: parsedAllowedRoutes }
+        : {}),
+      ...(parsedBreakGlassCode ? { break_glass_code: parsedBreakGlassCode } : {}),
       country: typeof payload.country === 'string' ? payload.country : 'AU',
       ...(parsedTokenUse ? { token_use: parsedTokenUse } : {}),
     },
@@ -499,6 +573,7 @@ export async function sealEdgeSessionToken(
   const iv = new Uint8Array(AES_GCM_IV_BYTES);
   crypto.getRandomValues(iv);
 
+  const isBreakGlassUnverified = claims.kyc_lane === 'break_glass_unverified';
   const compactPayload: Record<string, unknown> = {
     iss: claims.iss,
     sub: claims.sub,
@@ -506,12 +581,46 @@ export async function sealEdgeSessionToken(
     exp: claims.exp,
     iat: claims.iat,
     jti: claims.jti,
-    kyc_verified: true,
+    kyc_verified: isBreakGlassUnverified ? false : true,
     kyc_lane: claims.kyc_lane,
     country: claims.country,
   };
   if (claims.kyc_strength) {
     compactPayload.kyc_strength = claims.kyc_strength;
+  }
+  if (!isBreakGlassUnverified && Array.isArray(claims.scopes) && claims.scopes.length > 0) {
+    const cleanScopes = claims.scopes
+      .filter((s): s is string => typeof s === 'string' && /^[a-z0-9:_+-]{2,48}$/i.test(s.trim()))
+      .map((s) => s.trim());
+    if (cleanScopes.length > 0) {
+      compactPayload.scopes = cleanScopes;
+    }
+  }
+  if (
+    typeof claims.session_max_age === 'number' &&
+    Number.isInteger(claims.session_max_age) &&
+    claims.session_max_age >= 60 &&
+    claims.session_max_age <= 86_400
+  ) {
+    compactPayload.session_max_age = claims.session_max_age;
+  }
+  if (Array.isArray(claims.allowed_routes) && claims.allowed_routes.length > 0) {
+    const cleanRoutes = claims.allowed_routes
+      .filter((r): r is string => typeof r === 'string' && r.trim().startsWith('/'))
+      .map((r) => r.trim())
+      .slice(0, 12);
+    if (cleanRoutes.length > 0) {
+      compactPayload.allowed_routes = cleanRoutes;
+    }
+  }
+  if (typeof claims.break_glass_code === 'string' && claims.break_glass_code.trim().length > 0) {
+    compactPayload.break_glass_code = claims.break_glass_code.trim().slice(0, 48);
+  }
+  if (claims.session_country && /^[A-Z]{2}$/.test(claims.session_country)) {
+    compactPayload.session_country = claims.session_country;
+  }
+  if (claims.session_au_vpn === true) {
+    compactPayload.session_au_vpn = true;
   }
 
   const plaintext = encoder.encode(JSON.stringify(compactPayload));
@@ -607,20 +716,14 @@ export async function unsealEdgeSessionToken(
     return { valid: false, code: 'invalid_audience', message: 'Session audience mismatch' };
   }
 
-  if (payload.kyc_verified !== true) {
-    return {
-      valid: false,
-      code: 'not_kyc_verified',
-      message: 'Session missing kyc_verified === true',
-    };
-  }
-
   if (
     payload.kyc_lane !== 'default_id_sms' &&
     payload.kyc_lane !== 'default_id_bank' &&
     payload.kyc_lane !== 'lite_sms' &&
     payload.kyc_lane !== 'lite_bank' &&
-    payload.kyc_lane !== 'strong_id_sms_bank'
+    payload.kyc_lane !== 'strong_id_sms_bank' &&
+    payload.kyc_lane !== 'break_glass_id' &&
+    payload.kyc_lane !== 'break_glass_unverified'
   ) {
     return {
       valid: false,
@@ -628,6 +731,61 @@ export async function unsealEdgeSessionToken(
       message: 'Session missing valid kyc_lane',
     };
   }
+
+  const isBreakGlassUnverified = payload.kyc_lane === 'break_glass_unverified';
+  const isBreakGlass = isBreakGlassUnverified || payload.kyc_lane === 'break_glass_id';
+
+  if (isBreakGlassUnverified) {
+    if (payload.kyc_verified !== false) {
+      return {
+        valid: false,
+        code: 'invalid_claims',
+        message: 'break_glass_unverified session must carry kyc_verified === false',
+      };
+    }
+  } else if (payload.kyc_verified !== true) {
+    return {
+      valid: false,
+      code: 'not_kyc_verified',
+      message: 'Session missing kyc_verified === true',
+    };
+  }
+
+  const parsedSessionMaxAge =
+    typeof payload.session_max_age === 'number' &&
+    Number.isInteger(payload.session_max_age) &&
+    payload.session_max_age >= 60 &&
+    payload.session_max_age <= 86_400
+      ? payload.session_max_age
+      : undefined;
+
+  const parsedAllowedRoutes = Array.isArray(payload.allowed_routes)
+    ? payload.allowed_routes
+        .filter(
+          (r): r is string =>
+            typeof r === 'string' &&
+            r.trim().length > 0 &&
+            r.trim().length <= 256 &&
+            r.trim().startsWith('/'),
+        )
+        .map((r) => r.trim())
+        .slice(0, 12)
+    : undefined;
+
+  if (isBreakGlass) {
+    if (parsedSessionMaxAge === undefined || !parsedAllowedRoutes || parsedAllowedRoutes.length === 0) {
+      return {
+        valid: false,
+        code: 'invalid_claims',
+        message: 'Break-glass session missing session_max_age or allowed_routes',
+      };
+    }
+  }
+
+  const parsedBreakGlassCode =
+    typeof payload.break_glass_code === 'string' && payload.break_glass_code.trim().length > 0
+      ? payload.break_glass_code.trim().slice(0, 48)
+      : undefined;
 
   const parsedStrength =
     payload.kyc_strength === 'lite' ||
@@ -656,6 +814,22 @@ export async function unsealEdgeSessionToken(
     return { valid: false, code: 'invalid_claims', message: 'Session missing required claims' };
   }
 
+  const parsedSessionCountry =
+    typeof payload.session_country === 'string' && /^[A-Z]{2}$/.test(payload.session_country)
+      ? payload.session_country
+      : undefined;
+  const parsedSessionAuVpn = payload.session_au_vpn === true;
+
+  const parsedScopes =
+    !isBreakGlassUnverified && Array.isArray(payload.scopes)
+      ? payload.scopes
+          .filter(
+            (s): s is string =>
+              typeof s === 'string' && /^[a-z0-9:_+-]{2,48}$/i.test(s.trim()),
+          )
+          .map((s) => s.trim())
+      : [];
+
   return {
     valid: true,
     claims: {
@@ -665,7 +839,7 @@ export async function unsealEdgeSessionToken(
       exp: payload.exp,
       iat: payload.iat,
       jti: payload.jti,
-      kyc_verified: true,
+      kyc_verified: !isBreakGlassUnverified,
       kyc_lane: payload.kyc_lane,
       kyc_strength:
         parsedStrength ??
@@ -673,8 +847,18 @@ export async function unsealEdgeSessionToken(
           ? 'lite'
           : payload.kyc_lane === 'strong_id_sms_bank'
             ? 'strong'
-            : undefined),
+            : payload.kyc_lane === 'break_glass_id'
+              ? 'standard'
+              : undefined),
+      ...(parsedScopes.length > 0 ? { scopes: parsedScopes } : {}),
+      ...(parsedSessionMaxAge !== undefined ? { session_max_age: parsedSessionMaxAge } : {}),
+      ...(parsedAllowedRoutes && parsedAllowedRoutes.length > 0
+        ? { allowed_routes: parsedAllowedRoutes }
+        : {}),
+      ...(parsedBreakGlassCode ? { break_glass_code: parsedBreakGlassCode } : {}),
       country: typeof payload.country === 'string' ? payload.country : 'AU',
+      ...(parsedSessionCountry ? { session_country: parsedSessionCountry } : {}),
+      ...(parsedSessionAuVpn ? { session_au_vpn: true } : {}),
       token_use: 'session',
     },
   };

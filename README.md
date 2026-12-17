@@ -1,15 +1,16 @@
 # @23pass/node — Official 23Pass Node.js & Edge SDK
 
-Official Route Guard middleware and Action Widget token verifier for **[23Pass](https://23pass.com.au)** — verified Australian human identity with zero DNS changes and zero reverse proxy cutover.
+Official **Route Guard** middleware, **Action Widget** verifier, and **23Pass Login** (`"Continue with 23Pass"` OIDC + PKCE) SDK for **[23Pass](https://23pass.com.au)** — verified Australian human identity and drop-in 3FA with zero DNS changes and zero reverse proxy cutover.
 
 Works across **Node.js 18+**, **Express**, **Next.js (Node & Edge)**, **Hono**, **Cloudflare Workers**, **Cloudflare Pages Functions**, **Bun**, and **Deno** using standard Web Crypto APIs.
 
 ## Features
 
 - **Zero DNS changes:** Drop middleware into your existing app or Worker without touching nameservers or proxying customer traffic.
+- **23Pass Login (OIDC + PKCE `S256`):** Built-in `createPass23LoginRequest()`, `exchangePass23LoginCode()`, `verifyPass23LoginIdToken()` (cached `RS256` JWKS verification with automatic key-rotation refresh), and `fetchPass23LoginUserInfo()`.
 - **Live Dashboard route sync:** Polls `GET /api/v1/policy` in the background with `ETag` / `304 Not Modified` caching and stale-while-error resilience on outages.
-- **Post-Quantum Cryptography (NIST FIPS 204 `ML-DSA-87`):** Verifies `/__23pass/callback` handoff tokens offline via cached RFC 9964 `AKP` JWKS (plus `Ed25519` / `EdDSA` / `ES256` fallback).
-- **Sub-millisecond local sessions:** Seals verified sessions into compact `v2pqc.` `AES-256-GCM` cookies (`< 0.1 ms` verification, zero network round-trips).
+- **Post-Quantum Cryptography (NIST FIPS 204 `ML-DSA-87`):** Verifies `/__23pass/callback` handoff tokens offline via cached RFC 9964 `AKP` JWKS with `requirePqc` enforcement and strict audience + 120 s handoff TTL validation.
+- **Sub-millisecond local sessions & header tokens:** Seals verified sessions into 256-bit `v2pqc.` `AES-256-GCM` cookies (`< 0.1 ms` verification) and accepts `X-23Pass-Token` / `Authorization: Bearer` headers for non-browser APIs. Supports `0`-day action-only step-up cookies, configurable age checks (`18+` / custom + `+ID`), scoped session revocation, and 1-time admin break-glass links.
 - **Instant geo-jump & AU VPN revocation:** Automatically revokes AU-verified cookies if replayed from an overseas IP, conflicting CDN geo headers, or a commercial AU VPN ASN.
 - **Monotonic identity strength tiers:** Enforces `lite < standard < strong` assurance levels across SMS, AU Bank, and AU Photo ID lanes.
 
@@ -118,7 +119,7 @@ app.use(
 
 ### Action Widget Server Verification (`verifyPass23Token`)
 
-Pair with `@23pass/js` or `<script src="https://auth.23pass.com.au/sdk.js" async defer></script>`:
+Pair with `@23pass/js` or `<script src="https://auth.23pass.com/sdk.js" async defer></script>`:
 
 ```ts
 import { verifyPass23Token } from '@23pass/node';
@@ -135,12 +136,41 @@ if (!check.valid) {
 }
 ```
 
+### 23Pass Login ("Continue with 23Pass" — OIDC + PKCE)
+
+Let verified Australians sign in passwordlessly with a 1-Tap Passkey and receive a privacy-preserving pairwise `sub` plus verified `kyc_strength` (`lite`, `standard`, or `strong`):
+
+```ts
+import { createPass23LoginRequest, exchangePass23LoginCode } from '@23pass/node';
+
+// 1. Start route: generate PKCE S256 + CSRF state + OIDC nonce
+const login = await createPass23LoginRequest({
+  clientId: process.env.PASS23_CLIENT_ID!, // p23oidc_...
+  redirectUri: 'https://your-app.com.au/api/auth/callback/23pass',
+  minStrength: 'standard', // 'lite' | 'standard' | 'strong'
+});
+// Save login.codeVerifier, login.state, login.nonce in httpOnly cookies, then redirect to login.authorizeUrl
+
+// 2. Callback route: verify state, exchange code, and verify RS256 id_token against /.well-known/oidc-jwks.json
+const result = await exchangePass23LoginCode({
+  clientId: process.env.PASS23_CLIENT_ID!,
+  clientSecret: process.env.PASS23_CLIENT_SECRET, // omit for public PKCE clients
+  code: req.query.code,
+  redirectUri: 'https://your-app.com.au/api/auth/callback/23pass',
+  codeVerifier: savedCodeVerifier,
+  expectedNonce: savedNonce,
+  minStrength: 'standard',
+});
+
+// result.claims -> { sub (pairwise), kyc_verified: true, kyc_strength, country: 'AU', amr, verified_factors }
+```
+
 ## Security Notes
 
 - **Works on any host or CDN (privacy-preserving regional & VPN detection):** On Cloudflare Workers and Pages, native `request.cf` metadata is used directly (`0 ms`). On standard origin servers (Express, Next.js, Hono, VPS, PaaS) or CDNs that do not expose network-type metadata, `@23pass/node` automatically evaluates truncated IPv4 `/24` and IPv6 `/48` prefixes with a 15-minute local LRU cache (`< 0.1 ms` warm, zero raw visitor IPs transmitted, zero lookups on public routes).
 - **Configure `trustedGeoProvider` to match your hosting stack:** Defaults to `'auto'`. Use `'edge'` on bare servers/VPS/PaaS without a CDN, `'cloudflare' | 'vercel' | 'cloudfront' | 'gcp'` behind a pinned CDN, or `'none'` to disable regional detection.
 - **Offline callback replay cache (`consumedJtis`):** When `/__23pass/callback` redeems a handoff JWT offline via cached JWKS, replay protection uses a bounded in-memory `Map` per isolate/process. Because handoff JWTs are short-lived (120 s) and bound to a single tenant audience, this protects single-instance and warm edge isolates; for strict globally-atomic single-use guarantees across fleets, use `verifyPass23Token()` (which redeems atomically via `POST /api/v1/verify`).
-- **Live Integration Status & Signed Probes:** `@23pass/node` sends `X-23Pass-SDK: @23pass/node/2.1.0` during `/api/v1/policy` syncs and answers HMAC-SHA256 authenticated `X-23Pass-Probe` challenges on `GET /__23pass/callback` so the 23Pass Dashboard **Status** tab and **Quick Start → Verify Your Integration** can cryptographically verify live deployment health (even in Monitor Mode) while silently ignoring unauthenticated probes.
+- **Live Integration Status & Signed Probes:** `@23pass/node` sends `X-23Pass-SDK: @23pass/node/2.2.0` during `/api/v1/policy` syncs and answers HMAC-SHA256 authenticated `X-23Pass-Probe` challenges on `GET /__23pass/callback` so the 23Pass Dashboard **Status** tab and **Quick Start → Verify Your Integration** can cryptographically verify live deployment health (even in Monitor Mode) while silently ignoring unauthenticated probes.
 - See [SECURITY.md](./SECURITY.md) for responsible disclosure.
 
 ## Documentation & License

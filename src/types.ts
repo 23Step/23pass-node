@@ -13,13 +13,22 @@ export type IdentityLane =
   | 'lite_bank'
   | 'strong_id_sms_bank';
 
-export type SdkVerificationLane = IdentityLane | 'domestic_fastpath' | 'monitor_pass';
+export type SdkVerificationLane =
+  | IdentityLane
+  | 'domestic_fastpath'
+  | 'monitor_pass'
+  | 'break_glass_id'
+  | 'break_glass_unverified';
 
 export interface ProtectedRouteRule {
   pattern: string;
   methods?: HttpMethod[];
   gate_policy?: GatePolicy;
   min_identity_strength?: KycStrength;
+  /** Optional per-route minimum age override (`1..120`, `null` = explicitly disable site age gate, `undefined` = inherit). */
+  min_age?: number | null;
+  /** Optional non-PII identity scopes required for this route (e.g. `age:16+`, `age:18+`, `age:21+`, `age:25+`, `au_state:NSW`). */
+  required_scopes?: string[];
   unauth_action?: UnauthAction;
 }
 
@@ -30,10 +39,22 @@ export interface Pass23EdgeJwtClaims {
   exp: number;
   iat: number;
   jti: string;
-  kyc_verified: true;
+  kyc_verified: boolean;
   kyc_lane: SdkVerificationLane;
   kyc_strength?: KycStrength;
+  /** Non-PII granted identity scopes sealed into the local session cookie. */
+  scopes?: string[];
+  /** Hard session cookie TTL cap in seconds (required for break-glass passes, 60..86400). */
+  session_max_age?: number;
+  /** Route patterns authorized by a break-glass pass (e.g. `['/admin/*']`). */
+  allowed_routes?: string[];
+  /** Human-readable break-glass pass code (e.g. `BG-7K4M-9X2P`). */
+  break_glass_code?: string;
   country: string;
+  /** ISO-2 country where the local session cookie was sealed at `/__23pass/callback` (e.g. `AU`, `PL`). */
+  session_country?: string;
+  /** True if the session cookie was verified while connected via an AU commercial VPN ASN. */
+  session_au_vpn?: boolean;
   token_use?: 'session' | 'callback' | 'sdk_action';
 }
 
@@ -48,6 +69,10 @@ export interface SdkPolicySnapshot {
   protected_routes: ProtectedRouteRule[];
   gate_policy: GatePolicy;
   min_identity_strength: KycStrength;
+  /** Optional site-level default minimum age (`1..120`, or `null` when disabled). */
+  min_age?: number | null;
+  /** When true, Lite (SMS/Bank) mode is disabled and age checks strictly require Photo ID (`age:<N>+`). */
+  age_require_id?: boolean;
   session_ttl_days: number;
   block_au_vpns: boolean;
   allow_verified_bots: boolean;
@@ -63,6 +88,8 @@ export interface SdkPolicySnapshot {
   au_vpn_asns: number[];
   /** Stateless HMAC token minted by `GET /api/v1/policy` for Cloudflare Edge `POST /api/v1/geo` lookups. */
   geo_token?: string;
+  /** Per-site active user session revocations (`user_id -> revoked_at` Unix seconds). */
+  revoked_users?: Record<string, number>;
   updated_at: string;
 }
 
@@ -84,8 +111,14 @@ export interface SdkVerifyTokenResponse {
   site_key?: string;
   user_id?: string;
   country?: string;
+  kyc_verified?: boolean;
   kyc_lane?: SdkVerificationLane;
   kyc_strength?: KycStrength;
+  scopes?: string[];
+  missing_scopes?: string[];
+  session_max_age?: number;
+  allowed_routes?: string[];
+  break_glass_code?: string;
   token_use?: 'session' | 'callback' | 'sdk_action';
   jti?: string;
   issued_at?: string;
@@ -148,6 +181,34 @@ function parseProtectedRouteRule(raw: unknown): ProtectedRouteRule | null {
     minIdentityStrength = raw.min_identity_strength as KycStrength;
   }
 
+  let minAge: number | null | undefined;
+  if (raw.min_age === null) {
+    minAge = null;
+  } else if (raw.min_age !== undefined) {
+    if (
+      typeof raw.min_age !== 'number' ||
+      !Number.isInteger(raw.min_age) ||
+      raw.min_age < 1 ||
+      raw.min_age > 120
+    ) {
+      return null;
+    }
+    minAge = raw.min_age;
+  }
+
+  let requiredScopes: string[] | undefined;
+  if (raw.required_scopes !== undefined) {
+    if (!Array.isArray(raw.required_scopes) || raw.required_scopes.length > 12) return null;
+    const cleanScopes: string[] = [];
+    for (const s of raw.required_scopes) {
+      if (typeof s !== 'string') return null;
+      const trimmedScope = s.trim();
+      if (!/^[a-z0-9:_+-]{2,48}$/i.test(trimmedScope)) return null;
+      if (!cleanScopes.includes(trimmedScope)) cleanScopes.push(trimmedScope);
+    }
+    if (cleanScopes.length > 0) requiredScopes = cleanScopes;
+  }
+
   let unauthAction: UnauthAction = 'auto';
   if (raw.unauth_action !== undefined) {
     if (
@@ -164,6 +225,8 @@ function parseProtectedRouteRule(raw: unknown): ProtectedRouteRule | null {
     methods,
     ...(gatePolicy ? { gate_policy: gatePolicy } : {}),
     ...(minIdentityStrength ? { min_identity_strength: minIdentityStrength } : {}),
+    ...(minAge !== undefined ? { min_age: minAge } : {}),
+    ...(requiredScopes ? { required_scopes: requiredScopes } : {}),
     unauth_action: unauthAction,
   };
 }
@@ -191,6 +254,22 @@ export function parseSdkPolicySnapshot(raw: unknown): SdkPolicySnapshot | null {
   ) {
     return null;
   }
+  let minAge: number | null = null;
+  if (raw.min_age !== undefined && raw.min_age !== null) {
+    if (
+      typeof raw.min_age !== 'number' ||
+      !Number.isInteger(raw.min_age) ||
+      raw.min_age < 1 ||
+      raw.min_age > 120
+    ) {
+      return null;
+    }
+    minAge = raw.min_age;
+  }
+  if (raw.age_require_id !== undefined && typeof raw.age_require_id !== 'boolean') {
+    return null;
+  }
+  const ageRequireId = raw.age_require_id === true;
   if (
     typeof raw.session_ttl_days !== 'number' ||
     !Number.isInteger(raw.session_ttl_days) ||
@@ -253,6 +332,26 @@ export function parseSdkPolicySnapshot(raw: unknown): SdkPolicySnapshot | null {
     }
   }
 
+  let revokedUsers: Record<string, number> | undefined;
+  if (raw.revoked_users !== undefined) {
+    if (!isRecord(raw.revoked_users)) return null;
+    const cleaned: Record<string, number> = {};
+    for (const [uid, ts] of Object.entries(raw.revoked_users)) {
+      if (
+        uid.length > 0 &&
+        typeof ts === 'number' &&
+        Number.isFinite(ts) &&
+        Number.isInteger(ts) &&
+        ts > 0
+      ) {
+        cleaned[uid] = ts;
+      }
+    }
+    if (Object.keys(cleaned).length > 0) {
+      revokedUsers = cleaned;
+    }
+  }
+
   if (typeof raw.updated_at !== 'string') return null;
 
   return {
@@ -266,6 +365,8 @@ export function parseSdkPolicySnapshot(raw: unknown): SdkPolicySnapshot | null {
     protected_routes: protectedRoutes,
     gate_policy: raw.gate_policy,
     min_identity_strength: raw.min_identity_strength,
+    ...(minAge !== null ? { min_age: minAge } : {}),
+    ...(ageRequireId ? { age_require_id: true } : {}),
     session_ttl_days: raw.session_ttl_days,
     block_au_vpns: raw.block_au_vpns,
     allow_verified_bots: raw.allow_verified_bots,
@@ -278,6 +379,7 @@ export function parseSdkPolicySnapshot(raw: unknown): SdkPolicySnapshot | null {
     jwks: { keys: jwkKeys },
     au_vpn_asns: auVpnAsns,
     ...(geoToken ? { geo_token: geoToken } : {}),
+    ...(revokedUsers ? { revoked_users: revokedUsers } : {}),
     updated_at: raw.updated_at,
   };
 }

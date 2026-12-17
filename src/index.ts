@@ -13,8 +13,11 @@ import {
   CALLBACK_NEXT_PARAM,
   CALLBACK_PATH,
   CALLBACK_TOKEN_PARAM,
+  DEFAULT_ACTION_SESSION_TTL_SECONDS,
   DEFAULT_SESSION_TTL_DAYS,
   DEV_SESSION_COOKIE_NAME,
+  MAX_ACTION_SESSION_TTL_SECONDS,
+  MIN_ACTION_SESSION_TTL_SECONDS,
   PASS23_DEFAULT_AUTH_ORIGIN,
   PASS23_HEADERS,
   POLICY_SYNC_DEFAULT_INTERVAL_MS,
@@ -63,8 +66,11 @@ export {
   CALLBACK_NEXT_PARAM,
   CALLBACK_PATH,
   CALLBACK_TOKEN_PARAM,
+  DEFAULT_ACTION_SESSION_TTL_SECONDS,
   DEFAULT_SESSION_TTL_DAYS,
   DEV_SESSION_COOKIE_NAME,
+  MAX_ACTION_SESSION_TTL_SECONDS,
+  MIN_ACTION_SESSION_TTL_SECONDS,
   PASS23_DEFAULT_AUTH_ORIGIN,
   PASS23_HEADERS,
   POLICY_SYNC_DEFAULT_INTERVAL_MS,
@@ -133,6 +139,25 @@ export {
   type TenantStatus,
   type UnauthAction,
 } from './types.js';
+export {
+  buildPass23LoginUrl,
+  clearPass23LoginJwksCache,
+  createPass23LoginRequest,
+  exchangePass23LoginCode,
+  fetchPass23LoginUserInfo,
+  generatePass23PkcePair,
+  verifyPass23LoginIdToken,
+  type BuildPass23LoginUrlOptions,
+  type CreatePass23LoginRequestOptions,
+  type ExchangePass23LoginCodeOptions,
+  type FetchPass23LoginUserInfoOptions,
+  type Pass23LoginClaims,
+  type Pass23LoginRequest,
+  type Pass23LoginTokenResult,
+  type Pass23LoginUserInfo,
+  type Pass23PkcePair,
+  type VerifyPass23LoginIdTokenOptions,
+} from './login.js';
 
 export interface Pass23FallbackPolicy {
   hostname: string;
@@ -141,6 +166,10 @@ export interface Pass23FallbackPolicy {
   protected_routes?: ProtectedRouteRule[];
   gate_policy?: GatePolicy;
   min_identity_strength?: KycStrength;
+  /** Optional site-level default minimum age (`1..120`, or `null` when disabled). */
+  min_age?: number | null;
+  /** When true, Lite (SMS/Bank) mode is disabled and age checks strictly require Photo ID (`age:<N>+`). */
+  age_require_id?: boolean;
   session_ttl_days?: number;
   block_au_vpns?: boolean;
   allow_verified_bots?: boolean;
@@ -200,12 +229,14 @@ export interface Pass23MiddlewareConfig {
   siteKey: string;
   /** Secret Key (`sk_live_...`) — kept strictly server-side in environment variables. */
   secretKey: string;
-  /** 23Pass verification origin (default `https://auth.23pass.com.au`). */
+  /** 23Pass verification origin (default `https://auth.23pass.com`). */
   authOrigin?: string;
   /** Optional local secret for sealing the AES-256-GCM session cookie (defaults to `secretKey`). */
   cookieSecret?: string;
-  /** Override trusted-device cookie lifetime in days (0–90; defaults to Dashboard setting, usually 30). */
+  /** Override trusted-device cookie lifetime in days (0–90; 0 = non-persistent action-only browser session cookie; defaults to Dashboard setting, usually 30). */
   sessionDays?: number;
+  /** Cryptographic lifetime in seconds (60–3600, default 900 = 15 min) for action-only sessions when `session_ttl_days = 0`. */
+  actionSessionTtlSeconds?: number;
   /** Override fail-open behavior during 23Pass outages (defaults to Dashboard setting). */
   failOpen?: boolean;
   /** Background ETag policy sync interval in ms (default 60_000). */
@@ -240,6 +271,12 @@ export interface Pass23MiddlewareConfig {
   geoCacheTtlMs?: number;
   /** Maximum cached `/24` & `/48` subnet entries in memory (default `4096`). */
   geoCacheMaxEntries?: number;
+  /**
+   * Require NIST FIPS 204 post-quantum ML-DSA signatures when verifying Edge JWTs locally.
+   * Defaults to `true` whenever the synced JWKS contains any ML-DSA key (preventing classical
+   * algorithm downgrade); set `true` explicitly to fail closed even if a JWKS omits PQC keys.
+   */
+  requirePqc?: boolean;
   /** Optional custom fetch implementation (handy for testing). */
   fetchImpl?: typeof fetch;
 }
@@ -252,6 +289,9 @@ export interface Pass23RequestContext {
     | 'ip_allowlist'
     | 'verified_bot'
     | 'verified_cookie'
+    | 'verified_token'
+    | 'break_glass_id'
+    | 'break_glass_unverified'
     | 'domestic_fastpath'
     | 'monitor_would_gate'
     | 'fail_open';
@@ -260,14 +300,16 @@ export interface Pass23RequestContext {
   route: string;
   lane?: string;
   strength?: KycStrength;
+  scopes?: string[];
   userId?: string;
+  breakGlassCode?: string;
   botCategory?: string;
   failOpenState?: 'standby' | 'triggered';
   failOpenReason?: string;
 }
 
 export type Pass23EvaluationOutcome =
-  | { action: 'allow'; context: Pass23RequestContext }
+  | { action: 'allow'; context: Pass23RequestContext; clearCookies?: string[] }
   | { action: 'respond'; response: Response; context?: Pass23RequestContext };
 
 export interface VerifyPass23TokenInput {
@@ -277,6 +319,7 @@ export interface VerifyPass23TokenInput {
   ip?: string;
   expectedHostname?: string;
   requiredStrength?: KycStrength;
+  requiredScopes?: string[];
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
 }
@@ -287,6 +330,7 @@ interface CompiledPolicyState {
   jwkResolver: LocalJwkResolver | null;
   auVpnAsns: Set<number>;
   allowedBotCategories: Set<string>;
+  revokedUsers: Map<string, number>;
   etag: string | null;
   fetchedAtMs: number;
 }
@@ -324,6 +368,34 @@ function isLocalHostname(host: string): boolean {
     lower === '[::1]' ||
     lower.startsWith('[::1]:')
   );
+}
+
+function extractHeaderSessionToken(headers: Headers): { token: string; source: 'x-23pass-token' | 'bearer' } | null {
+  const direct = (headers.get(PASS23_HEADERS.TOKEN) ?? '').trim();
+  if (direct) {
+    return { token: direct, source: 'x-23pass-token' };
+  }
+  const auth = (headers.get('Authorization') ?? '').trim();
+  if (auth.toLowerCase().startsWith('bearer ')) {
+    const candidate = auth.slice(7).trim();
+    if (candidate.startsWith('v2pqc.') || candidate.split('.').length === 3) {
+      return { token: candidate, source: 'bearer' };
+    }
+  }
+  return null;
+}
+
+function wantsJsonTokenCallbackResponse(
+  headers: Headers,
+  bodyMode?: string,
+): boolean {
+  if (bodyMode === 'token' || bodyMode === 'header') return true;
+  const tokenModeHeader = (headers.get(PASS23_HEADERS.TOKEN_MODE) ?? '').trim().toLowerCase();
+  if (tokenModeHeader === 'header' || tokenModeHeader === 'token' || tokenModeHeader === 'json') {
+    return true;
+  }
+  const accept = (headers.get('Accept') ?? '').toLowerCase();
+  return accept.includes('application/json') && !accept.includes('text/html');
 }
 
 function isBrowserNavigationRequest(headers: Headers, method: string): boolean {
@@ -395,6 +467,12 @@ function isInteractiveSessionLane(
   lane: string | undefined,
 ): lane is 'default_id_sms' | 'default_id_bank' | 'lite_sms' | 'lite_bank' | 'strong_id_sms_bank' {
   return isInteractiveIdentityLane(lane);
+}
+
+function isBreakGlassSessionLane(
+  lane: string | undefined,
+): lane is 'break_glass_id' | 'break_glass_unverified' {
+  return lane === 'break_glass_id' || lane === 'break_glass_unverified';
 }
 
 function readValidIsoCountry(raw: string | null | undefined): string | null {
@@ -538,6 +616,13 @@ function buildSnapshotFromFallback(
   authOrigin: string,
   fallback: Pass23FallbackPolicy,
 ): SdkPolicySnapshot {
+  const validMinAge =
+    typeof fallback.min_age === 'number' &&
+    Number.isInteger(fallback.min_age) &&
+    fallback.min_age >= 1 &&
+    fallback.min_age <= 120
+      ? fallback.min_age
+      : null;
   return {
     version: 1,
     site_key: siteKey,
@@ -549,6 +634,8 @@ function buildSnapshotFromFallback(
     protected_routes: fallback.protected_routes ?? [],
     gate_policy: fallback.gate_policy ?? 'foreign_only',
     min_identity_strength: fallback.min_identity_strength ?? 'standard',
+    ...(validMinAge !== null ? { min_age: validMinAge } : {}),
+    ...(fallback.age_require_id ? { age_require_id: true } : {}),
     session_ttl_days: fallback.session_ttl_days ?? DEFAULT_SESSION_TTL_DAYS,
     block_au_vpns: fallback.block_au_vpns ?? true,
     allow_verified_bots: fallback.allow_verified_bots ?? true,
@@ -563,10 +650,154 @@ function buildSnapshotFromFallback(
   };
 }
 
+const EDGE_AGE_SCOPE_RE = /^age:([1-9]\d{0,2})\+$/;
+const EDGE_DECLARED_AGE_SCOPE_RE = /^age_declared:([1-9]\d{0,2})\+$/;
+
+function parseEdgeAgeScope(scope: string): number | null {
+  const m = EDGE_AGE_SCOPE_RE.exec(scope.trim());
+  if (!m) return null;
+  const age = Number.parseInt(m[1]!, 10);
+  return Number.isInteger(age) && age >= 1 && age <= 120 ? age : null;
+}
+
+function parseEdgeDeclaredAgeScope(scope: string): number | null {
+  const m = EDGE_DECLARED_AGE_SCOPE_RE.exec(scope.trim());
+  if (!m) return null;
+  const age = Number.parseInt(m[1]!, 10);
+  return Number.isInteger(age) && age >= 1 && age <= 120 ? age : null;
+}
+
+function getMaxEdgeAgeScope(scopes: readonly string[]): number | null {
+  let maxAge: number | null = null;
+  for (const s of scopes) {
+    const parsed = parseEdgeAgeScope(s);
+    if (parsed !== null && (maxAge === null || parsed > maxAge)) {
+      maxAge = parsed;
+    }
+  }
+  return maxAge;
+}
+
+function getMaxEdgeDeclaredAgeScope(scopes: readonly string[]): number | null {
+  let maxAge: number | null = null;
+  for (const s of scopes) {
+    const parsed = parseEdgeAgeScope(s) ?? parseEdgeDeclaredAgeScope(s);
+    if (parsed !== null && (maxAge === null || parsed > maxAge)) {
+      maxAge = parsed;
+    }
+  }
+  return maxAge;
+}
+
+function resolveEffectiveEdgeRequiredScopes(
+  siteMinAge: number | null | undefined,
+  matchedRule: ProtectedRouteRule | null,
+  ageRequireId: boolean,
+  baseStrength: KycStrength,
+): { requiredScopes: string[]; requiredMinAge: number | null } {
+  const nonAgeScopes: string[] = [];
+  let explicitVerifiedRuleAge: number | null = null;
+  let explicitDeclaredRuleAge: number | null = null;
+  for (const raw of matchedRule?.required_scopes ?? []) {
+    if (typeof raw !== 'string') continue;
+    const clean = raw.trim();
+    if (!clean) continue;
+    const parsedVerified = parseEdgeAgeScope(clean);
+    if (parsedVerified !== null) {
+      if (explicitVerifiedRuleAge === null || parsedVerified > explicitVerifiedRuleAge) {
+        explicitVerifiedRuleAge = parsedVerified;
+      }
+      continue;
+    }
+    const parsedDeclared = parseEdgeDeclaredAgeScope(clean);
+    if (parsedDeclared !== null) {
+      if (explicitDeclaredRuleAge === null || parsedDeclared > explicitDeclaredRuleAge) {
+        explicitDeclaredRuleAge = parsedDeclared;
+      }
+      continue;
+    }
+    if (!nonAgeScopes.includes(clean)) {
+      nonAgeScopes.push(clean);
+    }
+  }
+
+  const explicitAnyRuleAge =
+    explicitVerifiedRuleAge !== null && explicitDeclaredRuleAge !== null
+      ? Math.max(explicitVerifiedRuleAge, explicitDeclaredRuleAge)
+      : (explicitVerifiedRuleAge ?? explicitDeclaredRuleAge);
+
+  let effectiveMinAge: number | null = null;
+  if (
+    typeof matchedRule?.min_age === 'number' &&
+    Number.isInteger(matchedRule.min_age) &&
+    matchedRule.min_age >= 1 &&
+    matchedRule.min_age <= 120
+  ) {
+    effectiveMinAge =
+      explicitAnyRuleAge !== null
+        ? Math.max(matchedRule.min_age, explicitAnyRuleAge)
+        : matchedRule.min_age;
+  } else if (matchedRule?.min_age === null) {
+    effectiveMinAge = explicitAnyRuleAge;
+  } else if (explicitAnyRuleAge !== null) {
+    effectiveMinAge = explicitAnyRuleAge;
+  } else if (
+    typeof siteMinAge === 'number' &&
+    Number.isInteger(siteMinAge) &&
+    siteMinAge >= 1 &&
+    siteMinAge <= 120
+  ) {
+    effectiveMinAge = siteMinAge;
+  }
+
+  const requiredScopes = [...nonAgeScopes];
+  if (effectiveMinAge !== null) {
+    const useDeclaredAge =
+      !ageRequireId && baseStrength === 'lite' && explicitVerifiedRuleAge === null;
+    requiredScopes.push(
+      useDeclaredAge ? `age_declared:${effectiveMinAge}+` : `age:${effectiveMinAge}+`,
+    );
+  }
+  return { requiredScopes, requiredMinAge: effectiveMinAge };
+}
+
+function findMissingEdgeScopes(
+  grantedScopes: readonly string[],
+  requiredScopes: readonly string[],
+): string[] {
+  if (requiredScopes.length === 0) return [];
+  const grantedSet = new Set(grantedScopes.map((s) => s.trim()));
+  const maxGrantedAge = getMaxEdgeAgeScope(grantedScopes);
+  const maxDeclaredAge = getMaxEdgeDeclaredAgeScope(grantedScopes);
+  const missing: string[] = [];
+  for (const req of requiredScopes) {
+    const reqVerifiedAge = parseEdgeAgeScope(req);
+    const reqDeclaredAge = reqVerifiedAge === null ? parseEdgeDeclaredAgeScope(req) : null;
+    const ok =
+      reqVerifiedAge !== null
+        ? maxGrantedAge !== null && maxGrantedAge >= reqVerifiedAge
+        : reqDeclaredAge !== null
+          ? maxDeclaredAge !== null && maxDeclaredAge >= reqDeclaredAge
+          : grantedSet.has(req);
+    if (!ok && !missing.includes(req)) {
+      missing.push(req);
+    }
+  }
+  return missing;
+}
+
 function compilePolicy(snapshot: SdkPolicySnapshot, etag: string | null): CompiledPolicyState {
   const jwkKeys = snapshot.jwks?.keys ?? [];
   const jwkResolver =
     jwkKeys.length > 0 ? createCachedLocalJwkSet(snapshot.jwks as JSONWebKeySet) : null;
+  const revokedUsers = new Map<string, number>();
+  if (snapshot.revoked_users) {
+    for (const [uid, ts] of Object.entries(snapshot.revoked_users)) {
+      if (uid && typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
+        revokedUsers.set(uid, Math.floor(ts));
+      }
+    }
+  }
   return {
     snapshot,
     routeMatcher: compileRouteMatcher(snapshot.protected_routes),
@@ -577,14 +808,48 @@ function compilePolicy(snapshot: SdkPolicySnapshot, etag: string | null): Compil
         .map((c) => c.trim().toLowerCase())
         .filter(Boolean),
     ),
+    revokedUsers,
     etag,
     fetchedAtMs: Date.now(),
   };
 }
 
+function isClaimsRevokedByPolicy(
+  claims: Pass23EdgeJwtClaims,
+  policy: CompiledPolicyState,
+): boolean {
+  if (policy.revokedUsers.size === 0) return false;
+  const revokedAt = policy.revokedUsers.get(claims.sub);
+  return revokedAt !== undefined && claims.iat <= revokedAt;
+}
+
+function buildClearSessionCookieHeaders(cookies: Map<string, string>): string[] {
+  const headers: string[] = [];
+  if (cookies.has(SESSION_COOKIE_NAME)) {
+    headers.push(`${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure`);
+  }
+  if (cookies.has(DEV_SESSION_COOKIE_NAME)) {
+    headers.push(`${DEV_SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax`);
+  }
+  return headers;
+}
+
+function appendClearCookiesToResponse(response: Response, clearCookies?: string[]): Response {
+  if (!clearCookies || clearCookies.length === 0) return response;
+  const headers = new Headers(response.headers);
+  for (const cookie of clearCookies) {
+    headers.append('Set-Cookie', cookie);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 /**
  * Action Widget server-side helper: verifies a one-time `23pass_token` submitted by the browser SDK
- * against `POST https://auth.23pass.com.au/api/v1/verify` with zero local crypto setup.
+ * against `POST https://auth.23pass.com/api/v1/verify` with zero local crypto setup.
  */
 export async function verifyPass23Token(
   input: VerifyPass23TokenInput,
@@ -611,6 +876,9 @@ export async function verifyPass23Token(
         ...(input.ip ? { ip: input.ip } : {}),
         ...(input.expectedHostname ? { expected_hostname: input.expectedHostname } : {}),
         ...(input.requiredStrength ? { required_strength: input.requiredStrength } : {}),
+        ...(input.requiredScopes && input.requiredScopes.length > 0
+          ? { required_scopes: input.requiredScopes }
+          : {}),
       }),
       signal: controller.signal,
     });
@@ -691,6 +959,30 @@ export class Pass23Guard {
     }
     this.consumedJtis.set(jti, expUnixSec);
     return true;
+  }
+
+  getPolicyStatus(): {
+    synced: boolean;
+    hostname: string | null;
+    mode: TenantMode | null;
+    status: string | null;
+    etag: string | null;
+    protectedRoutesCount: number;
+    fetchedAt: string | null;
+  } {
+    const snap = this.compiled?.snapshot ?? null;
+    return {
+      synced: Boolean(this.compiled && this.compiled.fetchedAtMs > 0),
+      hostname: snap?.hostname ?? null,
+      mode: snap?.mode ?? null,
+      status: snap?.status ?? null,
+      etag: this.compiled?.etag ?? null,
+      protectedRoutesCount: snap?.protected_routes.length ?? 0,
+      fetchedAt:
+        this.compiled && this.compiled.fetchedAtMs > 0
+          ? new Date(this.compiled.fetchedAtMs).toISOString()
+          : null,
+    };
   }
 
   async syncPolicy(force = false): Promise<CompiledPolicyState | null> {
@@ -866,14 +1158,90 @@ export class Pass23Guard {
     );
   }
 
+  private async resolveEffectiveGeo(
+    geo: ReturnType<typeof extractClientGeo>,
+    policy: CompiledPolicyState,
+    trustedGeoProvider: TrustedGeoProvider,
+    effectiveFailOpen: boolean,
+    waitUntil?: (promise: Promise<unknown>) => void,
+  ): Promise<{
+    resolvedCountry: string;
+    resolvedGeoConflict: boolean;
+    effectiveAsn: number | null;
+    isAuVpn: boolean;
+  }> {
+    const snap = policy.snapshot;
+    let resolvedCountry = geo.country;
+    let resolvedGeoConflict = geo.geoConflict;
+    const resolvedAsns = [...geo.asns];
+    let edgeIsAuVpn = false;
+
+    const isPinnedCdn =
+      trustedGeoProvider === 'cloudflare' ||
+      trustedGeoProvider === 'vercel' ||
+      trustedGeoProvider === 'cloudfront' ||
+      trustedGeoProvider === 'gcp';
+    const geoLookupEnabled =
+      this.config.geoLookup !== false && !this.config.localOnly && Boolean(snap.geo_token);
+    const publicPrefix =
+      geo.clientIpInfo && !geo.clientIpInfo.isPrivate ? geo.clientIpInfo.prefix : null;
+
+    const needsEdgeLookup =
+      geoLookupEnabled &&
+      !geo.usedDevHeader &&
+      !geo.hasNativeCf &&
+      trustedGeoProvider !== 'none' &&
+      publicPrefix !== null &&
+      (trustedGeoProvider === 'edge' ||
+        trustedGeoProvider === 'auto' ||
+        (isPinnedCdn &&
+          resolvedCountry === 'AU' &&
+          snap.block_au_vpns &&
+          resolvedAsns.length === 0));
+
+    if (needsEdgeLookup && publicPrefix) {
+      const edgeHit = await this.lookupEdgeGeo(publicPrefix, policy, waitUntil);
+      if (edgeHit) {
+        if (trustedGeoProvider === 'edge' || trustedGeoProvider === 'auto') {
+          resolvedCountry = edgeHit.country;
+          resolvedGeoConflict = false;
+          resolvedAsns.length = 0;
+        }
+        if (edgeHit.asn !== null && !resolvedAsns.includes(edgeHit.asn)) {
+          resolvedAsns.push(edgeHit.asn);
+        }
+        edgeIsAuVpn = edgeHit.isAuVpn;
+      } else if (trustedGeoProvider === 'edge' || (trustedGeoProvider === 'auto' && !effectiveFailOpen)) {
+        // Fail closed when edge geo lookup is unavailable so spoofed client headers cannot grant fast-path
+        resolvedCountry = 'XX';
+      }
+    }
+
+    const matchedVpnAsn =
+      resolvedAsns.find((candidate) => policy.auVpnAsns.has(candidate)) ?? null;
+    const effectiveAsn = matchedVpnAsn ?? resolvedAsns[0] ?? null;
+    const isAuVpn =
+      resolvedCountry === 'AU' &&
+      snap.block_au_vpns &&
+      (edgeIsAuVpn || matchedVpnAsn !== null);
+
+    return { resolvedCountry, resolvedGeoConflict, effectiveAsn, isAuVpn };
+  }
+
   private async handleCallback(
     request: Request,
     url: URL,
     policy: CompiledPolicyState,
+    callbackGeo: {
+      resolvedCountry: string;
+      resolvedGeoConflict: boolean;
+      isAuVpn: boolean;
+    },
   ): Promise<Response> {
     const method = request.method.toUpperCase();
     let token = url.searchParams.get(CALLBACK_TOKEN_PARAM)?.trim() ?? '';
     let nextPath = sanitizeRelativeNextPath(url.searchParams.get(CALLBACK_NEXT_PARAM));
+    let bodyMode: string | undefined;
 
     if (method === 'POST') {
       const ct = (request.headers.get('Content-Type') ?? '').toLowerCase();
@@ -881,13 +1249,16 @@ export class Pass23Guard {
         const form = new URLSearchParams(await request.text());
         token = form.get(CALLBACK_TOKEN_PARAM)?.trim() || token;
         nextPath = sanitizeRelativeNextPath(form.get(CALLBACK_NEXT_PARAM) || nextPath);
+        bodyMode = form.get('mode')?.trim() || undefined;
       } else if (ct.includes('application/json')) {
         const body = (await request.json().catch(() => null)) as {
           pass_token?: string;
           next?: string;
+          mode?: string;
         } | null;
         token = body?.pass_token?.trim() || token;
         nextPath = sanitizeRelativeNextPath(body?.next || nextPath);
+        bodyMode = body?.mode?.trim() || undefined;
       }
     }
 
@@ -901,9 +1272,11 @@ export class Pass23Guard {
     let claims: Pass23EdgeJwtClaims | null = null;
 
     if (policy.jwkResolver) {
+      const requirePqc = this.config.requirePqc ?? policy.jwkResolver.pqcKeys.length > 0;
       const localCheck = await verifyEdgeJwt(token, policy.jwkResolver, {
         expectedIssuer,
         expectedAudience: expectedHost,
+        requirePqc,
       });
       if (!localCheck.valid) {
         return Response.json(
@@ -912,7 +1285,8 @@ export class Pass23Guard {
         );
       }
       if (
-        !isInteractiveSessionLane(localCheck.claims.kyc_lane) ||
+        (!isInteractiveSessionLane(localCheck.claims.kyc_lane) &&
+          !isBreakGlassSessionLane(localCheck.claims.kyc_lane)) ||
         localCheck.claims.token_use === 'sdk_action'
       ) {
         return Response.json(
@@ -945,7 +1319,11 @@ export class Pass23Guard {
           { status: 403, headers: { 'Cache-Control': 'no-store' } },
         );
       }
-      if (!isInteractiveSessionLane(remote.kyc_lane) || remote.token_use === 'sdk_action') {
+      if (
+        (!isInteractiveSessionLane(remote.kyc_lane) &&
+          !isBreakGlassSessionLane(remote.kyc_lane)) ||
+        remote.token_use === 'sdk_action'
+      ) {
         return Response.json(
           {
             error: 'Only interactive 23Pass verification tokens can establish a session cookie',
@@ -954,6 +1332,8 @@ export class Pass23Guard {
           { status: 403, headers: { 'Cache-Control': 'no-store' } },
         );
       }
+      const isRemoteBreakGlass = isBreakGlassSessionLane(remote.kyc_lane);
+      const isRemoteBreakGlassUnverified = remote.kyc_lane === 'break_glass_unverified';
       const nowSec = Math.floor(Date.now() / 1000);
       claims = {
         iss: expectedIssuer,
@@ -962,31 +1342,125 @@ export class Pass23Guard {
         iat: nowSec,
         exp: nowSec + 12 * 3600,
         jti: remote.jti,
-        kyc_verified: true,
+        kyc_verified: isRemoteBreakGlassUnverified ? false : true,
         kyc_lane: remote.kyc_lane,
-        kyc_strength: isLiteIdentityLane(remote.kyc_lane)
-          ? 'lite'
-          : remote.kyc_lane === 'strong_id_sms_bank'
-            ? 'strong'
-            : (remote.kyc_strength ?? 'standard'),
+        kyc_strength: isRemoteBreakGlassUnverified
+          ? undefined
+          : isLiteIdentityLane(remote.kyc_lane)
+            ? 'lite'
+            : remote.kyc_lane === 'strong_id_sms_bank'
+              ? 'strong'
+              : (remote.kyc_strength ?? 'standard'),
+        ...(Array.isArray(remote.scopes) && remote.scopes.length > 0 && !isRemoteBreakGlassUnverified
+          ? { scopes: remote.scopes }
+          : {}),
+        ...(isRemoteBreakGlass && typeof remote.session_max_age === 'number'
+          ? { session_max_age: remote.session_max_age }
+          : {}),
+        ...(isRemoteBreakGlass && Array.isArray(remote.allowed_routes)
+          ? { allowed_routes: remote.allowed_routes }
+          : {}),
+        ...(isRemoteBreakGlass && remote.break_glass_code
+          ? { break_glass_code: remote.break_glass_code }
+          : {}),
         country: remote.country ?? 'AU',
       };
     }
 
-    const sessionDays = Math.max(
-      1,
-      Math.min(90, this.config.sessionDays ?? policy.snapshot.session_ttl_days ?? DEFAULT_SESSION_TTL_DAYS),
-    );
-    const maxAgeSeconds = sessionDays * 24 * 60 * 60;
+    if (isClaimsRevokedByPolicy(claims, policy)) {
+      return Response.json(
+        {
+          error: 'This 23Pass verification profile has been cleared and revoked',
+          code: 'session_revoked',
+        },
+        { status: 403, headers: { 'Cache-Control': 'no-store' } },
+      );
+    }
+
+    const isBreakGlass = isBreakGlassSessionLane(claims.kyc_lane);
+    if (isBreakGlass) {
+      if (
+        typeof claims.session_max_age !== 'number' ||
+        !Number.isInteger(claims.session_max_age) ||
+        claims.session_max_age < 60 ||
+        claims.session_max_age > 86_400 ||
+        !Array.isArray(claims.allowed_routes) ||
+        claims.allowed_routes.length === 0
+      ) {
+        return Response.json(
+          {
+            error: 'Break-glass handoff token missing valid session_max_age or allowed_routes',
+            code: 'invalid_break_glass_claims',
+          },
+          { status: 403, headers: { 'Cache-Control': 'no-store' } },
+        );
+      }
+    }
+
+    const rawConfiguredSessionDays =
+      this.config.sessionDays ?? policy.snapshot.session_ttl_days ?? DEFAULT_SESSION_TTL_DAYS;
+    const configuredSessionDays = Number.isFinite(rawConfiguredSessionDays)
+      ? Math.max(0, Math.min(90, Math.floor(rawConfiguredSessionDays)))
+      : DEFAULT_SESSION_TTL_DAYS;
+    const isActionOnlySession = !isBreakGlass && configuredSessionDays === 0;
+    const rawActionTtl = this.config.actionSessionTtlSeconds ?? DEFAULT_ACTION_SESSION_TTL_SECONDS;
+    const actionSessionTtlSeconds = Number.isFinite(rawActionTtl)
+      ? Math.max(
+          MIN_ACTION_SESSION_TTL_SECONDS,
+          Math.min(MAX_ACTION_SESSION_TTL_SECONDS, Math.floor(rawActionTtl)),
+        )
+      : DEFAULT_ACTION_SESSION_TTL_SECONDS;
+    const defaultMaxAgeSeconds = isActionOnlySession
+      ? actionSessionTtlSeconds
+      : Math.max(1, configuredSessionDays) * 24 * 60 * 60;
+    const maxAgeSeconds = isBreakGlass
+      ? Math.max(60, Math.min(86_400, Math.floor(claims.session_max_age!)))
+      : typeof claims.session_max_age === 'number' &&
+          Number.isInteger(claims.session_max_age) &&
+          claims.session_max_age >= 60
+        ? Math.min(defaultMaxAgeSeconds, claims.session_max_age)
+        : defaultMaxAgeSeconds;
     const nowSec = Math.floor(Date.now() / 1000);
+    const sessionIat =
+      typeof claims.iat === 'number' && Number.isFinite(claims.iat) && claims.iat > 0
+        ? Math.min(Math.floor(claims.iat), nowSec)
+        : nowSec;
+    const verifiedSessionCountry =
+      !callbackGeo.resolvedGeoConflict &&
+      callbackGeo.resolvedCountry !== 'XX' &&
+      /^[A-Z]{2}$/.test(callbackGeo.resolvedCountry)
+        ? callbackGeo.resolvedCountry
+        : undefined;
     const sessionClaims: Pass23EdgeJwtClaims = {
       ...claims,
-      iat: nowSec,
+      iat: sessionIat,
       exp: nowSec + maxAgeSeconds,
+      ...(verifiedSessionCountry ? { session_country: verifiedSessionCountry } : {}),
+      ...(verifiedSessionCountry === 'AU' && callbackGeo.isAuVpn ? { session_au_vpn: true } : {}),
       token_use: 'session',
     };
 
     const sealed = await sealEdgeSessionToken(sessionClaims, this.cookieSecret);
+    if (wantsJsonTokenCallbackResponse(request.headers, bodyMode)) {
+      return Response.json(
+        {
+          ok: true,
+          token_type: '23pass',
+          header: PASS23_HEADERS.TOKEN,
+          session_token: sealed,
+          expires_at: new Date(sessionClaims.exp * 1000).toISOString(),
+          user_id: sessionClaims.sub,
+          kyc_lane: sessionClaims.kyc_lane,
+          kyc_strength: sessionClaims.kyc_strength ?? 'standard',
+          country: sessionClaims.session_country ?? sessionClaims.country,
+        },
+        {
+          status: 200,
+          headers: { 'Cache-Control': 'no-store' },
+        },
+      );
+    }
+
     const insecureLocal =
       this.config.allowInsecureLocalCookie === true ||
       (url.protocol === 'http:' && isLocalHostname(url.host));
@@ -994,7 +1468,7 @@ export class Pass23Guard {
     const cookieAttrs = [
       `${cookieName}=${sealed}`,
       'Path=/',
-      `Max-Age=${maxAgeSeconds}`,
+      ...(isActionOnlySession ? [] : [`Max-Age=${maxAgeSeconds}`]),
       'HttpOnly',
       'SameSite=Lax',
       ...(insecureLocal ? [] : ['Secure']),
@@ -1079,9 +1553,16 @@ export class Pass23Guard {
 
     // 1. Dedicated callback handoff (`/__23pass/callback`)
     if (canonicalPath === CALLBACK_PATH) {
+      const callbackGeo = await this.resolveEffectiveGeo(
+        geo,
+        policy,
+        trustedGeoProvider,
+        effectiveFailOpen,
+        options?.waitUntil,
+      );
       return {
         action: 'respond',
-        response: await this.handleCallback(request, url, policy),
+        response: await this.handleCallback(request, url, policy, callbackGeo),
       };
     }
 
@@ -1131,16 +1612,32 @@ export class Pass23Guard {
     }
 
     const effectiveGatePolicy: GatePolicy = matchedRule?.gate_policy ?? snap.gate_policy;
-    const requiredStrength = normalizeKycStrength(
+    const ageRequireId = snap.age_require_id === true;
+    const rawRequiredStrength = normalizeKycStrength(
       matchedRule?.min_identity_strength ?? snap.min_identity_strength,
       'standard',
     );
+    const baseRequiredStrength: KycStrength =
+      ageRequireId && rawRequiredStrength === 'lite' ? 'standard' : rawRequiredStrength;
+    const { requiredScopes, requiredMinAge } = resolveEffectiveEdgeRequiredScopes(
+      snap.min_age,
+      matchedRule,
+      ageRequireId,
+      baseRequiredStrength,
+    );
+    const requiresIdForScopes = requiredScopes.some(
+      (s) =>
+        parseEdgeAgeScope(s) !== null || s.startsWith('au_state:') || s === 'bank:name_matched',
+    );
+    const requiredStrength: KycStrength =
+      requiresIdForScopes && baseRequiredStrength === 'lite' ? 'standard' : baseRequiredStrength;
 
     // 3b. Verified crawlers/bots allowlist (Cloudflare `request.cf.verifiedBotCategory`)
-    // Only applies on `foreign_only` routes so `all_traffic` admin vaults stay strictly human-verified.
+    // Only applies on `foreign_only` routes without age/identity scope requirements.
     if (
       snap.allow_verified_bots &&
       effectiveGatePolicy === 'foreign_only' &&
+      requiredScopes.length === 0 &&
       geo.verifiedBotCategory &&
       policy.allowedBotCategories.has(geo.verifiedBotCategory.toLowerCase())
     ) {
@@ -1164,100 +1661,189 @@ export class Pass23Guard {
     //    spoofed `CF-IPCountry: AU` / `X-23Pass-CF-ASN` headers on bare servers & proxies.
     //  - Pinned CDN (`'cloudflare' | 'vercel' | 'cloudfront' | 'gcp'`): enriches missing ASN only
     //    when CDN reports `AU` and `block_au_vpns` is enabled (non-AU traffic pays 0 lookups).
-    let resolvedCountry = geo.country;
-    let resolvedGeoConflict = geo.geoConflict;
-    const resolvedAsns = [...geo.asns];
-    let edgeIsAuVpn = false;
+    const { resolvedCountry, resolvedGeoConflict, effectiveAsn, isAuVpn } =
+      await this.resolveEffectiveGeo(
+        geo,
+        policy,
+        trustedGeoProvider,
+        effectiveFailOpen,
+        options?.waitUntil,
+      );
 
-    const isPinnedCdn =
-      trustedGeoProvider === 'cloudflare' ||
-      trustedGeoProvider === 'vercel' ||
-      trustedGeoProvider === 'cloudfront' ||
-      trustedGeoProvider === 'gcp';
-    const geoLookupEnabled =
-      this.config.geoLookup !== false && !this.config.localOnly && Boolean(snap.geo_token);
-    const publicPrefix =
-      geo.clientIpInfo && !geo.clientIpInfo.isPrivate ? geo.clientIpInfo.prefix : null;
-
-    const needsEdgeLookup =
-      geoLookupEnabled &&
-      !geo.usedDevHeader &&
-      !geo.hasNativeCf &&
-      trustedGeoProvider !== 'none' &&
-      publicPrefix !== null &&
-      (trustedGeoProvider === 'edge' ||
-        trustedGeoProvider === 'auto' ||
-        (isPinnedCdn &&
-          resolvedCountry === 'AU' &&
-          snap.block_au_vpns &&
-          resolvedAsns.length === 0));
-
-    if (needsEdgeLookup && publicPrefix) {
-      const edgeHit = await this.lookupEdgeGeo(publicPrefix, policy, options?.waitUntil);
-      if (edgeHit) {
-        if (trustedGeoProvider === 'edge' || trustedGeoProvider === 'auto') {
-          resolvedCountry = edgeHit.country;
-          resolvedGeoConflict = false;
-          resolvedAsns.length = 0;
-        }
-        if (edgeHit.asn !== null && !resolvedAsns.includes(edgeHit.asn)) {
-          resolvedAsns.push(edgeHit.asn);
-        }
-        edgeIsAuVpn = edgeHit.isAuVpn;
-      } else if (trustedGeoProvider === 'edge' || (trustedGeoProvider === 'auto' && !effectiveFailOpen)) {
-        // Fail closed when edge geo lookup is unavailable so spoofed client headers cannot grant fast-path
-        resolvedCountry = 'XX';
+    // 4. Local <0.1 ms session check: Header token (`X-23Pass-Token` / `Authorization: Bearer`)
+    //    or `v2pqc.` AES-256-GCM cookie (both with instant geo-jump & AU-VPN revocation!)
+    const expectedIssuer = normalizeOrigin(snap.auth_origin || this.authOrigin);
+    let missingScopesFromSession: string[] = [];
+    const evaluateVerifiedClaims = (
+      claims: Pass23EdgeJwtClaims,
+      decision: 'verified_cookie' | 'verified_token',
+    ): Pass23EvaluationOutcome | null => {
+      const isBreakGlass = isBreakGlassSessionLane(claims.kyc_lane);
+      if (
+        (!isInteractiveSessionLane(claims.kyc_lane) && !isBreakGlass) ||
+        claims.token_use === 'sdk_action'
+      ) {
+        return null;
       }
-    }
+      if (isClaimsRevokedByPolicy(claims, policy)) {
+        return null;
+      }
+      const boundCountry = claims.session_country ?? claims.country;
+      const boundOnAuVpn = claims.session_au_vpn === true;
+      const jumpedGeo =
+        resolvedGeoConflict ||
+        (boundCountry === 'AU'
+          ? (resolvedCountry !== 'XX' && resolvedCountry !== 'AU') || (!boundOnAuVpn && isAuVpn)
+          : boundCountry !== 'XX' &&
+            resolvedCountry !== 'XX' &&
+            resolvedCountry !== boundCountry &&
+            !(resolvedCountry === 'AU' && !isAuVpn));
+      if (jumpedGeo) {
+        return null;
+      }
 
-    const matchedVpnAsn =
-      resolvedAsns.find((candidate) => policy.auVpnAsns.has(candidate)) ?? null;
-    const effectiveAsn = matchedVpnAsn ?? resolvedAsns[0] ?? null;
-    const isAuVpn =
-      resolvedCountry === 'AU' &&
-      snap.block_au_vpns &&
-      (edgeIsAuVpn || matchedVpnAsn !== null);
-
-    // 4. Local <0.1 ms AES-256-GCM session cookie check (with instant geo-jump revocation!)
-    const cookies = parseCookies(request.headers.get('Cookie'));
-    const rawCookie = cookies.get(SESSION_COOKIE_NAME) ?? cookies.get(DEV_SESSION_COOKIE_NAME);
-    if (rawCookie) {
-      const check = await unsealEdgeSessionToken(rawCookie, this.cookieSecret, {
-        expectedIssuer: normalizeOrigin(snap.auth_origin || this.authOrigin),
-        expectedAudience: snap.hostname,
-      });
-      if (check.valid) {
-        const claims = check.claims;
-        // Geo-jump defense: if an AU-verified cookie is replayed from a foreign IP, conflicting geo headers, or AU commercial VPN, revoke immediately!
-        const jumpedToForeign =
-          claims.country === 'AU' &&
-          (resolvedGeoConflict || (resolvedCountry !== 'XX' && resolvedCountry !== 'AU') || isAuVpn);
-        const claimStrength = inferClaimKycStrength(
-          claims.kyc_strength,
-          isInteractiveIdentityLane(claims.kyc_lane) ? claims.kyc_lane : 'default_id_sms',
-        );
-        if (!jumpedToForeign && satisfiesIdentityStrength(claimStrength, requiredStrength)) {
+      if (isBreakGlass) {
+        if (
+          !Array.isArray(claims.allowed_routes) ||
+          claims.allowed_routes.length === 0 ||
+          !matchesBypassPath(canonicalPath, claims.allowed_routes)
+        ) {
+          return null;
+        }
+        if (claims.exp - claims.iat > 86_400 + 60) {
+          return null;
+        }
+        if (claims.kyc_lane === 'break_glass_unverified') {
+          // Owner-issued No-ID break-glass NEVER bypasses statutory/scoped routes (age, AU state, bank)
+          if (requiredScopes.length > 0) {
+            missingScopesFromSession = requiredScopes;
+            return null;
+          }
           return {
             action: 'allow',
             context: {
-              verified: true,
-              decision: 'verified_cookie',
-              country: claims.country,
+              verified: false,
+              decision: 'break_glass_unverified',
+              country: resolvedCountry !== 'XX' ? resolvedCountry : claims.country,
               asn: effectiveAsn,
               route: routeLabel,
-              lane: claims.kyc_lane,
-              strength: claimStrength,
+              lane: 'break_glass_unverified',
               userId: claims.sub,
+              ...(claims.break_glass_code ? { breakGlassCode: claims.break_glass_code } : {}),
               ...(effectiveFailOpen ? { failOpenState: 'standby' as const } : {}),
             },
           };
         }
+        // ID-verified break-glass: enforces required_scopes against actual verified ID scopes,
+        // while honoring admin-authorized emergency elevation for gate_policy & route strength.
+        const claimScopes = Array.isArray(claims.scopes) ? claims.scopes : [];
+        const missingForRoute = findMissingEdgeScopes(claimScopes, requiredScopes);
+        if (missingForRoute.length > 0) {
+          missingScopesFromSession = missingForRoute;
+          return null;
+        }
+        const claimStrength = normalizeKycStrength(claims.kyc_strength, 'standard');
+        return {
+          action: 'allow',
+          context: {
+            verified: true,
+            decision: 'break_glass_id',
+            country: resolvedCountry !== 'XX' ? resolvedCountry : claims.country,
+            asn: effectiveAsn,
+            route: routeLabel,
+            lane: 'break_glass_id',
+            strength: claimStrength,
+            ...(claimScopes.length > 0 ? { scopes: claimScopes } : {}),
+            userId: claims.sub,
+            ...(claims.break_glass_code ? { breakGlassCode: claims.break_glass_code } : {}),
+            ...(effectiveFailOpen ? { failOpenState: 'standby' as const } : {}),
+          },
+        };
+      }
+
+      const claimStrength = inferClaimKycStrength(
+        claims.kyc_strength,
+        isInteractiveIdentityLane(claims.kyc_lane) ? claims.kyc_lane : 'default_id_sms',
+      );
+      const claimScopes = Array.isArray(claims.scopes) ? claims.scopes : [];
+      const missingForRoute = findMissingEdgeScopes(claimScopes, requiredScopes);
+      if (missingForRoute.length > 0) {
+        missingScopesFromSession = missingForRoute;
+      }
+      if (
+        satisfiesIdentityStrength(claimStrength, requiredStrength) &&
+        missingForRoute.length === 0
+      ) {
+        return {
+          action: 'allow',
+          context: {
+            verified: true,
+            decision,
+            country: resolvedCountry !== 'XX' ? resolvedCountry : claims.country,
+            asn: effectiveAsn,
+            route: routeLabel,
+            lane: claims.kyc_lane,
+            strength: claimStrength,
+            ...(claimScopes.length > 0 ? { scopes: claimScopes } : {}),
+            userId: claims.sub,
+            ...(effectiveFailOpen ? { failOpenState: 'standby' as const } : {}),
+          },
+        };
+      }
+      return null;
+    };
+
+    const headerToken = extractHeaderSessionToken(request.headers);
+    if (headerToken) {
+      const sealedCheck = await unsealEdgeSessionToken(headerToken.token, this.cookieSecret, {
+        expectedIssuer,
+        expectedAudience: snap.hostname,
+      });
+      if (sealedCheck.valid) {
+        const outcome = evaluateVerifiedClaims(sealedCheck.claims, 'verified_token');
+        if (outcome) return outcome;
+      } else if (policy.jwkResolver && headerToken.token.split('.').length === 3) {
+        const requirePqc = this.config.requirePqc ?? policy.jwkResolver.pqcKeys.length > 0;
+        const jwtCheck = await verifyEdgeJwt(headerToken.token, policy.jwkResolver, {
+          expectedIssuer,
+          expectedAudience: snap.hostname,
+          requirePqc,
+        });
+        if (jwtCheck.valid) {
+          const outcome = evaluateVerifiedClaims(jwtCheck.claims, 'verified_token');
+          if (outcome) return outcome;
+        }
       }
     }
 
-    // 5. Domestic Australian fast-path (`foreign_only` + clean AU residential IP)
+    const allowDevSessionCookie =
+      this.config.allowInsecureLocalCookie === true ||
+      (url.protocol === 'http:' && isLocalHostname(url.host));
+    const cookies = parseCookies(request.headers.get('Cookie'));
+    const rawCookie =
+      cookies.get(SESSION_COOKIE_NAME) ??
+      (allowDevSessionCookie ? cookies.get(DEV_SESSION_COOKIE_NAME) : undefined);
+    let revokedCookieClearHeaders: string[] = [];
+    if (rawCookie) {
+      const check = await unsealEdgeSessionToken(rawCookie, this.cookieSecret, {
+        expectedIssuer,
+        expectedAudience: snap.hostname,
+      });
+      if (check.valid) {
+        if (isClaimsRevokedByPolicy(check.claims, policy)) {
+          revokedCookieClearHeaders = buildClearSessionCookieHeaders(cookies);
+        } else {
+          const outcome = evaluateVerifiedClaims(check.claims, 'verified_cookie');
+          if (outcome) return outcome;
+        }
+      }
+    }
+
+    // 5. Domestic Australian fast-path (`foreign_only` + clean AU residential IP + zero required_scopes)
+    // Routes requiring age checks (e.g. `age:16+` / `age:18+`) or state scopes never skip verification.
     if (
       effectiveGatePolicy === 'foreign_only' &&
+      requiredScopes.length === 0 &&
       !resolvedGeoConflict &&
       resolvedCountry === 'AU' &&
       !isAuVpn
@@ -1272,6 +1858,9 @@ export class Pass23Guard {
           route: routeLabel,
           ...(effectiveFailOpen ? { failOpenState: 'standby' as const } : {}),
         },
+        ...(revokedCookieClearHeaders.length > 0
+          ? { clearCookies: revokedCookieClearHeaders }
+          : {}),
       };
     }
 
@@ -1286,6 +1875,9 @@ export class Pass23Guard {
           asn: effectiveAsn,
           route: routeLabel,
         },
+        ...(revokedCookieClearHeaders.length > 0
+          ? { clearCookies: revokedCookieClearHeaders }
+          : {}),
       };
     }
 
@@ -1295,9 +1887,18 @@ export class Pass23Guard {
       site_key: snap.site_key,
     });
     if (resolvedCountry && resolvedCountry !== 'XX') verifyParams.set('country', resolvedCountry);
+    if (requiredScopes.length > 0) {
+      verifyParams.set('required_scopes', requiredScopes.join(','));
+    }
     verifyParams.set(
       'reason',
-      isAuVpn ? 'au_vpn' : effectiveGatePolicy === 'all_traffic' ? 'all_traffic' : 'foreign_ip',
+      missingScopesFromSession.length > 0 || requiredScopes.length > 0
+        ? 'scope_required'
+        : effectiveGatePolicy === 'all_traffic'
+          ? 'all_traffic'
+          : isAuVpn
+            ? 'au_vpn'
+            : 'foreign_ip',
     );
     const verifyUrl = `${normalizeOrigin(snap.auth_origin || this.authOrigin)}/verify?${verifyParams.toString()}`;
 
@@ -1307,31 +1908,50 @@ export class Pass23Guard {
       (unauthAction === 'auto' && isBrowserNavigationRequest(request.headers, method));
 
     if (shouldRedirect) {
+      const headers = new Headers({
+        Location: verifyUrl,
+        'Cache-Control': 'no-store',
+      });
+      for (const clearCookie of revokedCookieClearHeaders) {
+        headers.append('Set-Cookie', clearCookie);
+      }
       return {
         action: 'respond',
         response: new Response(null, {
           status: 302,
-          headers: {
-            Location: verifyUrl,
-            'Cache-Control': 'no-store',
-          },
+          headers,
         }),
       };
     }
 
     const status = unauthAction === 'block_403' ? 403 : 401;
+    const denyHeaders = new Headers({ 'Cache-Control': 'no-store' });
+    for (const clearCookie of revokedCookieClearHeaders) {
+      denyHeaders.append('Set-Cookie', clearCookie);
+    }
     return {
       action: 'respond',
       response: Response.json(
         {
-          error: '23pass_verification_required',
-          message: '23Pass Australian identity verification is required for this endpoint.',
+          error:
+            missingScopesFromSession.length > 0
+              ? '23pass_scope_required'
+              : '23pass_verification_required',
+          message:
+            missingScopesFromSession.length > 0
+              ? `23Pass verification with scope(s) ${missingScopesFromSession.join(', ')} is required for this endpoint.`
+              : '23Pass Australian identity verification is required for this endpoint.',
+          ...(requiredScopes.length > 0 ? { required_scopes: requiredScopes } : {}),
+          ...(requiredMinAge !== null ? { required_min_age: requiredMinAge } : {}),
+          ...(missingScopesFromSession.length > 0
+            ? { missing_scopes: missingScopesFromSession }
+            : {}),
           verify_url: verifyUrl,
           route: routeLabel,
         },
         {
           status,
-          headers: { 'Cache-Control': 'no-store' },
+          headers: denyHeaders,
         },
       ),
     };
@@ -1354,6 +1974,7 @@ function getOrCreateCachedGuard(
     config.authOrigin ?? '',
     config.cookieSecret ?? '',
     config.sessionDays ?? null,
+    config.actionSessionTtlSeconds ?? null,
     config.failOpen ?? null,
     config.policySyncIntervalMs ?? null,
     config.policyFetchTimeoutMs ?? null,
@@ -1457,23 +2078,28 @@ export function createCloudflareWorkerHandler<Env = Record<string, unknown>>(
       }
 
       if (options.onAllow) {
-        return await options.onAllow(request, env, ctx, result.context);
+        const res = await options.onAllow(request, env, ctx, result.context);
+        return appendClearCookiesToResponse(res, result.clearCookies);
       }
 
       if (options.forwardContextHeaders) {
         const headers = new Headers(request.headers);
+        headers.delete(PASS23_HEADERS.USER_ID);
         headers.delete(PASS23_HEADERS.LANE);
         headers.delete(PASS23_HEADERS.STRENGTH);
         headers.set(PASS23_HEADERS.VERIFIED, result.context.verified ? '1' : '0');
         headers.set(PASS23_HEADERS.DECISION, result.context.decision);
         headers.set(PASS23_HEADERS.COUNTRY, result.context.country);
         headers.set(PASS23_HEADERS.ROUTE, result.context.route);
+        if (result.context.userId) headers.set(PASS23_HEADERS.USER_ID, result.context.userId);
         if (result.context.lane) headers.set(PASS23_HEADERS.LANE, result.context.lane);
         if (result.context.strength) headers.set(PASS23_HEADERS.STRENGTH, result.context.strength);
-        return upstreamFetch(new Request(request, { headers }));
+        const res = await upstreamFetch(new Request(request, { headers }));
+        return appendClearCookiesToResponse(res, result.clearCookies);
       }
 
-      return upstreamFetch(request);
+      const res = await upstreamFetch(request);
+      return appendClearCookiesToResponse(res, result.clearCookies);
     },
   };
 }
@@ -1503,7 +2129,8 @@ export function createCloudflarePagesMiddleware<Env = Record<string, unknown>>(
       return result.response;
     }
     context.data.pass23 = result.context;
-    return context.next();
+    const res = await context.next();
+    return appendClearCookiesToResponse(res, result.clearCookies);
   };
 }
 
@@ -1550,6 +2177,7 @@ export function createHonoMiddleware<Env = Record<string, unknown>>(
       env?: Env;
       req: { raw: CloudflareIncomingRequest };
       set: (key: string, value: unknown) => void;
+      header?: (name: string, value: string, opts?: { append?: boolean }) => void;
       executionCtx?: CloudflareExecutionContextLike;
     },
     next: () => Promise<void>,
@@ -1586,6 +2214,11 @@ export function createHonoMiddleware<Env = Record<string, unknown>>(
       return result.response;
     }
     c.set('pass23', result.context);
+    if (result.clearCookies && result.clearCookies.length > 0 && typeof c.header === 'function') {
+      for (const clearCookie of result.clearCookies) {
+        c.header('Set-Cookie', clearCookie, { append: true });
+      }
+    }
     await next();
   };
 }
@@ -1639,12 +2272,23 @@ export function createExpressMiddleware(config: Pass23MiddlewareConfig) {
       const result = await guard.evaluateRequest(webReq, { peerIp });
       if (result.action === 'respond') {
         res.statusCode = result.response.status;
+        const setCookies =
+          typeof result.response.headers.getSetCookie === 'function'
+            ? result.response.headers.getSetCookie()
+            : [];
         result.response.headers.forEach((value, key) => {
+          if (key.toLowerCase() === 'set-cookie' && setCookies.length > 0) return;
           res.setHeader(key, value);
         });
+        if (setCookies.length > 0) {
+          res.setHeader('set-cookie', setCookies);
+        }
         const text = await result.response.text();
         res.end(text);
         return;
+      }
+      if (result.clearCookies && result.clearCookies.length > 0) {
+        res.setHeader('set-cookie', result.clearCookies);
       }
       req.pass23 = result.context;
       next();
