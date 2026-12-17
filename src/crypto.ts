@@ -317,6 +317,7 @@ function validateClaims(
           )
           .map((s) => s.trim())
       : [];
+  const parsedHwk = !isBreakGlassUnverified && payload.hwk === true ? true : undefined;
 
   return {
     valid: true,
@@ -338,6 +339,7 @@ function validateClaims(
             : payload.kyc_lane === 'break_glass_id'
               ? 'standard'
               : undefined),
+      ...(parsedHwk ? { hwk: true } : {}),
       ...(parsedScopes.length > 0 ? { scopes: parsedScopes } : {}),
       ...(parsedSessionMaxAge !== undefined ? { session_max_age: parsedSessionMaxAge } : {}),
       ...(parsedAllowedRoutes && parsedAllowedRoutes.length > 0
@@ -588,6 +590,9 @@ export async function sealEdgeSessionToken(
   if (claims.kyc_strength) {
     compactPayload.kyc_strength = claims.kyc_strength;
   }
+  if (claims.hwk === true && !isBreakGlassUnverified) {
+    compactPayload.hwk = true;
+  }
   if (!isBreakGlassUnverified && Array.isArray(claims.scopes) && claims.scopes.length > 0) {
     const cleanScopes = claims.scopes
       .filter((s): s is string => typeof s === 'string' && /^[a-z0-9:_+-]{2,48}$/i.test(s.trim()))
@@ -829,6 +834,7 @@ export async function unsealEdgeSessionToken(
           )
           .map((s) => s.trim())
       : [];
+  const parsedHwk = !isBreakGlassUnverified && payload.hwk === true ? true : undefined;
 
   return {
     valid: true,
@@ -850,6 +856,7 @@ export async function unsealEdgeSessionToken(
             : payload.kyc_lane === 'break_glass_id'
               ? 'standard'
               : undefined),
+      ...(parsedHwk ? { hwk: true } : {}),
       ...(parsedScopes.length > 0 ? { scopes: parsedScopes } : {}),
       ...(parsedSessionMaxAge !== undefined ? { session_max_age: parsedSessionMaxAge } : {}),
       ...(parsedAllowedRoutes && parsedAllowedRoutes.length > 0

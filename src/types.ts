@@ -25,6 +25,8 @@ export interface ProtectedRouteRule {
   methods?: HttpMethod[];
   gate_policy?: GatePolicy;
   min_identity_strength?: KycStrength;
+  /** Optional per-route requirement for a verified non-exportable physical security key (FIDO2 / AAL3). */
+  require_hardware_key?: boolean;
   /** Optional per-route minimum age override (`1..120`, `null` = explicitly disable site age gate, `undefined` = inherit). */
   min_age?: number | null;
   /** Optional non-PII identity scopes required for this route (e.g. `age:16+`, `age:18+`, `age:21+`, `age:25+`, `au_state:NSW`). */
@@ -42,6 +44,8 @@ export interface Pass23EdgeJwtClaims {
   kyc_verified: boolean;
   kyc_lane: SdkVerificationLane;
   kyc_strength?: KycStrength;
+  /** True strictly when authenticated via a verified non-exportable physical security key (FIDO2 USB/NFC). */
+  hwk?: boolean;
   /** Non-PII granted identity scopes sealed into the local session cookie. */
   scopes?: string[];
   /** Hard session cookie TTL cap in seconds (required for break-glass passes, 60..86400). */
@@ -69,6 +73,8 @@ export interface SdkPolicySnapshot {
   protected_routes: ProtectedRouteRule[];
   gate_policy: GatePolicy;
   min_identity_strength: KycStrength;
+  /** When true, routes require a verified non-exportable physical security key (`hwk: true`). */
+  require_hardware_key?: boolean;
   /** Optional site-level default minimum age (`1..120`, or `null` when disabled). */
   min_age?: number | null;
   /** When true, Lite (SMS/Bank) mode is disabled and age checks strictly require Photo ID (`age:<N>+`). */
@@ -114,6 +120,7 @@ export interface SdkVerifyTokenResponse {
   kyc_verified?: boolean;
   kyc_lane?: SdkVerificationLane;
   kyc_strength?: KycStrength;
+  hardware_key_verified?: boolean;
   scopes?: string[];
   missing_scopes?: string[];
   session_max_age?: number;
@@ -181,6 +188,12 @@ function parseProtectedRouteRule(raw: unknown): ProtectedRouteRule | null {
     minIdentityStrength = raw.min_identity_strength as KycStrength;
   }
 
+  let requireHardwareKey: boolean | undefined;
+  if (raw.require_hardware_key !== undefined) {
+    if (typeof raw.require_hardware_key !== 'boolean') return null;
+    requireHardwareKey = raw.require_hardware_key;
+  }
+
   let minAge: number | null | undefined;
   if (raw.min_age === null) {
     minAge = null;
@@ -225,6 +238,7 @@ function parseProtectedRouteRule(raw: unknown): ProtectedRouteRule | null {
     methods,
     ...(gatePolicy ? { gate_policy: gatePolicy } : {}),
     ...(minIdentityStrength ? { min_identity_strength: minIdentityStrength } : {}),
+    ...(requireHardwareKey !== undefined ? { require_hardware_key: requireHardwareKey } : {}),
     ...(minAge !== undefined ? { min_age: minAge } : {}),
     ...(requiredScopes ? { required_scopes: requiredScopes } : {}),
     unauth_action: unauthAction,
@@ -266,6 +280,10 @@ export function parseSdkPolicySnapshot(raw: unknown): SdkPolicySnapshot | null {
     }
     minAge = raw.min_age;
   }
+  if (raw.require_hardware_key !== undefined && typeof raw.require_hardware_key !== 'boolean') {
+    return null;
+  }
+  const requireHardwareKey = raw.require_hardware_key === true;
   if (raw.age_require_id !== undefined && typeof raw.age_require_id !== 'boolean') {
     return null;
   }
@@ -365,6 +383,7 @@ export function parseSdkPolicySnapshot(raw: unknown): SdkPolicySnapshot | null {
     protected_routes: protectedRoutes,
     gate_policy: raw.gate_policy,
     min_identity_strength: raw.min_identity_strength,
+    ...(requireHardwareKey ? { require_hardware_key: true } : {}),
     ...(minAge !== null ? { min_age: minAge } : {}),
     ...(ageRequireId ? { age_require_id: true } : {}),
     session_ttl_days: raw.session_ttl_days,

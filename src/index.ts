@@ -166,6 +166,7 @@ export interface Pass23FallbackPolicy {
   protected_routes?: ProtectedRouteRule[];
   gate_policy?: GatePolicy;
   min_identity_strength?: KycStrength;
+  require_hardware_key?: boolean;
   /** Optional site-level default minimum age (`1..120`, or `null` when disabled). */
   min_age?: number | null;
   /** When true, Lite (SMS/Bank) mode is disabled and age checks strictly require Photo ID (`age:<N>+`). */
@@ -300,6 +301,7 @@ export interface Pass23RequestContext {
   route: string;
   lane?: string;
   strength?: KycStrength;
+  hardwareKeyVerified?: boolean;
   scopes?: string[];
   userId?: string;
   breakGlassCode?: string;
@@ -319,6 +321,7 @@ export interface VerifyPass23TokenInput {
   ip?: string;
   expectedHostname?: string;
   requiredStrength?: KycStrength;
+  requireHardwareKey?: boolean;
   requiredScopes?: string[];
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
@@ -634,6 +637,7 @@ function buildSnapshotFromFallback(
     protected_routes: fallback.protected_routes ?? [],
     gate_policy: fallback.gate_policy ?? 'foreign_only',
     min_identity_strength: fallback.min_identity_strength ?? 'standard',
+    ...(fallback.require_hardware_key ? { require_hardware_key: true } : {}),
     ...(validMinAge !== null ? { min_age: validMinAge } : {}),
     ...(fallback.age_require_id ? { age_require_id: true } : {}),
     session_ttl_days: fallback.session_ttl_days ?? DEFAULT_SESSION_TTL_DAYS,
@@ -876,6 +880,7 @@ export async function verifyPass23Token(
         ...(input.ip ? { ip: input.ip } : {}),
         ...(input.expectedHostname ? { expected_hostname: input.expectedHostname } : {}),
         ...(input.requiredStrength ? { required_strength: input.requiredStrength } : {}),
+        ...(input.requireHardwareKey ? { require_hardware_key: true } : {}),
         ...(input.requiredScopes && input.requiredScopes.length > 0
           ? { required_scopes: input.requiredScopes }
           : {}),
@@ -1351,6 +1356,9 @@ export class Pass23Guard {
             : remote.kyc_lane === 'strong_id_sms_bank'
               ? 'strong'
               : (remote.kyc_strength ?? 'standard'),
+        ...(remote.hardware_key_verified === true && !isRemoteBreakGlassUnverified
+          ? { hwk: true }
+          : {}),
         ...(Array.isArray(remote.scopes) && remote.scopes.length > 0 && !isRemoteBreakGlassUnverified
           ? { scopes: remote.scopes }
           : {}),
@@ -1452,6 +1460,7 @@ export class Pass23Guard {
           user_id: sessionClaims.sub,
           kyc_lane: sessionClaims.kyc_lane,
           kyc_strength: sessionClaims.kyc_strength ?? 'standard',
+          hardware_key_verified: sessionClaims.hwk === true,
           country: sessionClaims.session_country ?? sessionClaims.country,
         },
         {
@@ -1631,6 +1640,10 @@ export class Pass23Guard {
     );
     const requiredStrength: KycStrength =
       requiresIdForScopes && baseRequiredStrength === 'lite' ? 'standard' : baseRequiredStrength;
+    const requiredHardwareKey: boolean =
+      matchedRule?.require_hardware_key !== undefined
+        ? Boolean(matchedRule.require_hardware_key)
+        : Boolean(snap.require_hardware_key);
 
     // 3b. Verified crawlers/bots allowlist (Cloudflare `request.cf.verifiedBotCategory`)
     // Only applies on `foreign_only` routes without age/identity scope requirements.
@@ -1674,6 +1687,7 @@ export class Pass23Guard {
     //    or `v2pqc.` AES-256-GCM cookie (both with instant geo-jump & AU-VPN revocation!)
     const expectedIssuer = normalizeOrigin(snap.auth_origin || this.authOrigin);
     let missingScopesFromSession: string[] = [];
+    let missingHardwareKeyFromSession = false;
     const evaluateVerifiedClaims = (
       claims: Pass23EdgeJwtClaims,
       decision: 'verified_cookie' | 'verified_token',
@@ -1770,8 +1784,13 @@ export class Pass23Guard {
       if (missingForRoute.length > 0) {
         missingScopesFromSession = missingForRoute;
       }
+      const claimHardwareKeyVerified = claims.hwk === true;
+      if (requiredHardwareKey && !claimHardwareKeyVerified) {
+        missingHardwareKeyFromSession = true;
+      }
       if (
         satisfiesIdentityStrength(claimStrength, requiredStrength) &&
+        (!requiredHardwareKey || claimHardwareKeyVerified) &&
         missingForRoute.length === 0
       ) {
         return {
@@ -1784,6 +1803,7 @@ export class Pass23Guard {
             route: routeLabel,
             lane: claims.kyc_lane,
             strength: claimStrength,
+            ...(claimHardwareKeyVerified ? { hardwareKeyVerified: true } : {}),
             ...(claimScopes.length > 0 ? { scopes: claimScopes } : {}),
             userId: claims.sub,
             ...(effectiveFailOpen ? { failOpenState: 'standby' as const } : {}),
@@ -1890,6 +1910,9 @@ export class Pass23Guard {
     if (requiredScopes.length > 0) {
       verifyParams.set('required_scopes', requiredScopes.join(','));
     }
+    if (requiredHardwareKey) {
+      verifyParams.set('require_hwk', '1');
+    }
     verifyParams.set(
       'reason',
       missingScopesFromSession.length > 0 || requiredScopes.length > 0
@@ -1934,13 +1957,18 @@ export class Pass23Guard {
       response: Response.json(
         {
           error:
-            missingScopesFromSession.length > 0
-              ? '23pass_scope_required'
-              : '23pass_verification_required',
+            missingHardwareKeyFromSession
+              ? '23pass_hardware_key_required'
+              : missingScopesFromSession.length > 0
+                ? '23pass_scope_required'
+                : '23pass_verification_required',
           message:
-            missingScopesFromSession.length > 0
-              ? `23Pass verification with scope(s) ${missingScopesFromSession.join(', ')} is required for this endpoint.`
-              : '23Pass Australian identity verification is required for this endpoint.',
+            missingHardwareKeyFromSession
+              ? 'A verified Physical Security Key (FIDO2 USB/NFC) is required for this endpoint.'
+              : missingScopesFromSession.length > 0
+                ? `23Pass verification with scope(s) ${missingScopesFromSession.join(', ')} is required for this endpoint.`
+                : '23Pass Australian identity verification is required for this endpoint.',
+          ...(requiredHardwareKey ? { require_hardware_key: true } : {}),
           ...(requiredScopes.length > 0 ? { required_scopes: requiredScopes } : {}),
           ...(requiredMinAge !== null ? { required_min_age: requiredMinAge } : {}),
           ...(missingScopesFromSession.length > 0
@@ -2087,6 +2115,7 @@ export function createCloudflareWorkerHandler<Env = Record<string, unknown>>(
         headers.delete(PASS23_HEADERS.USER_ID);
         headers.delete(PASS23_HEADERS.LANE);
         headers.delete(PASS23_HEADERS.STRENGTH);
+        headers.delete(PASS23_HEADERS.HARDWARE_KEY);
         headers.set(PASS23_HEADERS.VERIFIED, result.context.verified ? '1' : '0');
         headers.set(PASS23_HEADERS.DECISION, result.context.decision);
         headers.set(PASS23_HEADERS.COUNTRY, result.context.country);
@@ -2094,6 +2123,7 @@ export function createCloudflareWorkerHandler<Env = Record<string, unknown>>(
         if (result.context.userId) headers.set(PASS23_HEADERS.USER_ID, result.context.userId);
         if (result.context.lane) headers.set(PASS23_HEADERS.LANE, result.context.lane);
         if (result.context.strength) headers.set(PASS23_HEADERS.STRENGTH, result.context.strength);
+        if (result.context.hardwareKeyVerified) headers.set(PASS23_HEADERS.HARDWARE_KEY, 'true');
         const res = await upstreamFetch(new Request(request, { headers }));
         return appendClearCookiesToResponse(res, result.clearCookies);
       }

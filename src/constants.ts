@@ -1,6 +1,6 @@
 export const PASS23_DEFAULT_AUTH_ORIGIN = 'https://auth.23pass.com';
 export const SDK_PACKAGE_NAME = '@23pass/node';
-export const SDK_PACKAGE_VERSION = '2.2.0';
+export const SDK_PACKAGE_VERSION = '2.3.0';
 
 export const SESSION_COOKIE_NAME = '__Host-23pass_session';
 export const DEV_SESSION_COOKIE_NAME = '23pass_session';
@@ -21,6 +21,7 @@ export const PASS23_HEADERS = {
   USER_ID: 'X-23Pass-User-Id',
   LANE: 'X-23Pass-Lane',
   STRENGTH: 'X-23Pass-Strength',
+  HARDWARE_KEY: 'X-23Pass-Hardware-Key',
   COUNTRY: 'X-23Pass-Country',
   DECISION: 'X-23Pass-Decision',
   ROUTE: 'X-23Pass-Route',

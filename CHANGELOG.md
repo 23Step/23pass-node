@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.3.0 — 2026-12-17
+
+- Added composable **Physical Security Key (FIDO2 / AAL3)** and **4FA** support: \`require_hardware_key\` policy & per-route enforcement, sealed \`hwk\` session claim, \`hardware_key_verified\` verification result, and \`X-23Pass-Hardware-Key\` context header.
+
 ## 2.2.0 — 2026-12-17
 
 - Added **23Pass Login** (`"Continue with 23Pass"` OIDC + PKCE `S256`) helpers: `generatePass23PkcePair()`, `buildPass23LoginUrl()`, `createPass23LoginRequest()`, `exchangePass23LoginCode()`, `verifyPass23LoginIdToken()` (cached `RS256` JWKS with automatic key-rotation refresh), and `fetchPass23LoginUserInfo()`.

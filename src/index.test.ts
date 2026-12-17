@@ -53,6 +53,7 @@ async function signTestEdgeJwt(
     tenantHostname: string;
     kycLane: SdkVerificationLane;
     kycStrength?: KycStrength;
+    hwk?: boolean;
     country: string;
     issuer: string;
     tokenUse?: 'session' | 'callback' | 'sdk_action';
@@ -74,6 +75,7 @@ async function signTestEdgeJwt(
     country: input.country.toUpperCase(),
   };
   if (input.kycStrength) payload.kyc_strength = input.kycStrength;
+  if (input.hwk) payload.hwk = true;
   if (input.tokenUse) payload.token_use = input.tokenUse;
   if (input.scopes) payload.scopes = input.scopes;
 
@@ -1245,7 +1247,7 @@ describe('@23pass/node Route Guard Middleware & Action Widget Verifier', () => {
       const body = (await forgedRes.response.json()) as { error?: string };
       expect(body.error).toBe('Missing pass_token');
     }
-    expect(seenSdkHeader).toBe('@23pass/node/2.2.0');
+    expect(seenSdkHeader).toBe('@23pass/node/2.3.0');
 
     // 2. Valid signed probe succeeds with cryptographic proof even in monitor mode
     const validChallenge = await createProbeChallenge(secretKey);
@@ -1260,7 +1262,7 @@ describe('@23pass/node Route Guard Middleware & Action Widget Verifier', () => {
       const body = (await probeRes.response.json()) as Record<string, unknown>;
       expect(body.ok).toBe(true);
       expect(body.sdk).toBe('@23pass/node');
-      expect(body.sdk_version).toBe('2.2.0');
+      expect(body.sdk_version).toBe('2.3.0');
       expect(body.site_key).toBe(siteKey);
       expect(body.mode).toBe('monitor');
       expect(body.policy_etag).toBe('"probe-etag-1"');
@@ -2123,6 +2125,188 @@ describe('@23pass/node Route Guard Middleware & Action Widget Verifier', () => {
       const body = (await declaredBlockedOnIdSite.response.json()) as { missing_scopes?: string[] };
       expect(body.missing_scopes).toEqual(['age:18+']);
     }
+  });
+
+  it('enforces site-level and per-route require_hardware_key (2FA & 4FA), redirects with require_hwk=1, returns 23pass_hardware_key_required JSON, and forwards X-23Pass-Hardware-Key', async () => {
+    const bundle = await generateTestMlDsa87Bundle();
+    const authOrigin = 'https://auth.23pass.com';
+    const secretKey = 'sk_live_hwk_middleware_0123456789abcdef';
+
+    const guard = new Pass23Guard({
+      siteKey: 'pk_live_hwk_guard',
+      secretKey,
+      authOrigin,
+      localOnly: true,
+      fallbackPolicy: {
+        hostname: 'treasury.example.com.au',
+        mode: 'enforce',
+        route_strategy: 'protect_listed',
+        gate_policy: 'all_traffic',
+        min_identity_strength: 'standard',
+        require_hardware_key: false,
+        protected_routes: [
+          {
+            pattern: '/wire/*',
+            methods: [],
+            gate_policy: 'all_traffic',
+            min_identity_strength: 'strong',
+            require_hardware_key: true,
+            unauth_action: 'auto',
+          },
+          {
+            pattern: '/standard/*',
+            methods: [],
+            gate_policy: 'all_traffic',
+            min_identity_strength: 'standard',
+            unauth_action: 'auto',
+          },
+        ],
+        jwks: bundle.jwks,
+      },
+    });
+
+    // Helper to seal a session cookie via /__23pass/callback
+    const mintCookie = async (opts: { strength: KycStrength; hwk?: boolean }) => {
+      const { token } = await signTestEdgeJwt(
+        {
+          userId: 'usr-hwk-mw-1',
+          tenantHostname: 'treasury.example.com.au',
+          kycLane: opts.strength === 'strong' ? 'strong_id_sms_bank' : 'default_id_sms',
+          kycStrength: opts.strength,
+          hwk: opts.hwk,
+          country: 'AU',
+          issuer: authOrigin,
+          tokenUse: 'callback',
+        },
+        bundle,
+      );
+      const cbRes = await guard.evaluateRequest(
+        new Request('https://treasury.example.com.au/__23pass/callback', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'CF-IPCountry': 'AU',
+          },
+          body: new URLSearchParams({ pass_token: token, next: '/wire/pay' }).toString(),
+        }),
+      );
+      expect(cbRes.action).toBe('respond');
+      if (cbRes.action !== 'respond') throw new Error('expected callback response');
+      const setCookie = cbRes.response.headers.get('Set-Cookie')!;
+      return setCookie.split(';')[0]!;
+    };
+
+    // 1. Strong cookie WITHOUT physical key -> allowed on /standard/*, blocked on /wire/* (4FA!)
+    const strongNoKeyCookie = await mintCookie({ strength: 'strong', hwk: false });
+
+    const stdOk = await guard.evaluateRequest(
+      new Request('https://treasury.example.com.au/standard/home', {
+        headers: { Cookie: strongNoKeyCookie, 'CF-IPCountry': 'AU', Accept: 'text/html' },
+      }),
+    );
+    expect(stdOk.action).toBe('allow');
+
+    const wireHtmlBlocked = await guard.evaluateRequest(
+      new Request('https://treasury.example.com.au/wire/pay', {
+        headers: { Cookie: strongNoKeyCookie, 'CF-IPCountry': 'AU', Accept: 'text/html' },
+      }),
+    );
+    expect(wireHtmlBlocked.action).toBe('respond');
+    if (wireHtmlBlocked.action === 'respond') {
+      expect(wireHtmlBlocked.response.status).toBe(302);
+      const loc = new URL(wireHtmlBlocked.response.headers.get('Location')!);
+      expect(loc.searchParams.get('require_hwk')).toBe('1');
+    }
+
+    const wireApiBlocked = await guard.evaluateRequest(
+      new Request('https://treasury.example.com.au/wire/pay', {
+        headers: { Cookie: strongNoKeyCookie, 'CF-IPCountry': 'AU', Accept: 'application/json' },
+      }),
+    );
+    expect(wireApiBlocked.action).toBe('respond');
+    if (wireApiBlocked.action === 'respond') {
+      expect(wireApiBlocked.response.status).toBe(401);
+      const body = (await wireApiBlocked.response.json()) as {
+        error: string;
+        require_hardware_key?: boolean;
+      };
+      expect(body.error).toBe('23pass_hardware_key_required');
+      expect(body.require_hardware_key).toBe(true);
+    }
+
+    // 2. Strong cookie WITH physical key (`hwk: true`) -> allowed on /wire/* & forwards X-23Pass-Hardware-Key: 1
+    const strongWithKeyCookie = await mintCookie({ strength: 'strong', hwk: true });
+    const wireAllowed = await guard.evaluateRequest(
+      new Request('https://treasury.example.com.au/wire/pay', {
+        headers: { Cookie: strongWithKeyCookie, 'CF-IPCountry': 'AU', Accept: 'text/html' },
+      }),
+    );
+    expect(wireAllowed.action).toBe('allow');
+    if (wireAllowed.action === 'allow') {
+      expect(wireAllowed.context.hardwareKeyVerified).toBe(true);
+      expect(wireAllowed.context.strength).toBe('strong');
+    }
+
+    // Verify Cloudflare Worker handler exposes hardwareKeyVerified & sets X-23Pass-Hardware-Key header
+    let workerContextHwk: boolean | undefined;
+    const workerHandler = createCloudflareWorkerHandler({
+      config: () => ({
+        siteKey: 'pk_live_hwk_guard',
+        secretKey,
+        authOrigin,
+        localOnly: true,
+        fallbackPolicy: {
+          hostname: 'treasury.example.com.au',
+          mode: 'enforce',
+          route_strategy: 'protect_all',
+          gate_policy: 'all_traffic',
+          min_identity_strength: 'strong',
+          require_hardware_key: true,
+          jwks: bundle.jwks,
+        },
+      }),
+      onAllow: (_req, _env, _ctx, pass23) => {
+        workerContextHwk = pass23.hardwareKeyVerified;
+        return new Response('ok', { status: 200 });
+      },
+    });
+    const workerRes = await workerHandler.fetch(
+      makeCfRequest(
+        'https://treasury.example.com.au/wire/pay',
+        { headers: { Cookie: strongWithKeyCookie, Accept: 'text/html' } },
+        { country: 'AU', asn: 1221 },
+      ),
+      {},
+      { waitUntil: () => undefined },
+    );
+    expect(workerRes.status).toBe(200);
+    expect(workerContextHwk).toBe(true);
+
+    // 3. Action Widget helper verifyPass23Token forwards require_hardware_key in request body
+    let capturedBody: Record<string, unknown> = {};
+    const mockFetch: typeof fetch = async (_url, init) => {
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return Response.json({
+        valid: true,
+        user_id: 'usr-hwk-mw-1',
+        kyc_lane: 'strong_id_sms_bank',
+        kyc_strength: 'strong',
+        hardware_key_verified: true,
+        country: 'AU',
+      });
+    };
+    const tokenRes = await verifyPass23Token({
+      token: 'mock.jwt.token',
+      secretKey,
+      authOrigin,
+      requireHardwareKey: true,
+      requiredStrength: 'strong',
+      fetchImpl: mockFetch,
+    });
+    expect(capturedBody.require_hardware_key).toBe(true);
+    expect(capturedBody.required_strength).toBe('strong');
+    expect(tokenRes.valid).toBe(true);
+    expect(tokenRes.hardware_key_verified).toBe(true);
   });
 
   it('rejects unprefixed 23pass_session dev cookies on HTTPS production requests to defeat subdomain cookie tossing', async () => {
