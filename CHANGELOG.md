@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.0 — 2026-12-18
+
+- Added **23Pass Identity** Verification Sessions & Signed Webhooks SDK helpers (`createIdentitySession`, `getIdentitySession`, `listIdentitySessions`, `cancelIdentitySession`, `redactIdentitySession`, `verify23PassWebhookSignature`) with planned optional AU Government DVS check fields (`options.dvs_check`).
+- Added Cloudflare Workers-safe runtime optimizations and a pluggable `replayStore` interface for distributed `/__23pass/callback` `jti` replay defense.
+- Hardened route matching with a linear-time NFA glob matcher (eliminating double-wildcard bugs and ReDoS), hardened Express localhost dev-header gating, and strengthened `RS256` OIDC ID token and `ML-DSA-87` crypto validation.
+
 ## 2.3.0 — 2026-12-17
 
 - Added composable **Physical Security Key (FIDO2 / AAL3)** and **4FA** support: \`require_hardware_key\` policy & per-route enforcement, sealed \`hwk\` session claim, \`hardware_key_verified\` verification result, and \`X-23Pass-Hardware-Key\` context header.

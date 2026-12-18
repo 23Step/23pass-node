@@ -215,5 +215,52 @@ describe('@23pass/node 23Pass Login OIDC + PKCE helpers', () => {
     const claims2 = await verifyPass23LoginIdToken(token2, { clientId, fetchImpl: fakeFetch });
     expect(claims2.sub).toBe('p23_rot_user');
     expect(fetches).toBe(2);
+
+    // 3. Unknown-kid flooding within 30s cooldown MUST NOT trigger additional JWKS fetches (MED-20)
+    const bogus = await makeTestOidcKeyPair('oidc-unknown-flood');
+    const floodTok = await makeToken(bogus.privateKey, bogus.kid);
+    await expect(
+      verifyPass23LoginIdToken(floodTok, { clientId, fetchImpl: fakeFetch }),
+    ).rejects.toThrow();
+    await expect(
+      verifyPass23LoginIdToken(floodTok, { clientId, fetchImpl: fakeFetch }),
+    ).rejects.toThrow();
+    expect(fetches).toBe(2);
+  });
+
+  it('enforces OIDC azp claim when multiple audiences are present (MED-20)', async () => {
+    const { privateKey, jwks, kid } = await makeTestOidcKeyPair('oidc-azp');
+    const issuer = 'https://auth.23pass.com';
+    const clientId = 'p23oidc_client_a';
+
+    const missingAzp = await new SignJWT({ kyc_verified: true, kyc_strength: 'standard', country: 'AU' })
+      .setProtectedHeader({ alg: 'RS256', kid })
+      .setIssuer(issuer)
+      .setSubject('p23_user_azp')
+      .setAudience([clientId, 'p23oidc_client_b'])
+      .setIssuedAt()
+      .setExpirationTime('10m')
+      .sign(privateKey);
+
+    await expect(
+      verifyPass23LoginIdToken(missingAzp, { clientId, jwks }),
+    ).rejects.toThrow(/azp/i);
+
+    const validAzp = await new SignJWT({
+      kyc_verified: true,
+      kyc_strength: 'standard',
+      country: 'AU',
+      azp: clientId,
+    })
+      .setProtectedHeader({ alg: 'RS256', kid })
+      .setIssuer(issuer)
+      .setSubject('p23_user_azp')
+      .setAudience([clientId, 'p23oidc_client_b'])
+      .setIssuedAt()
+      .setExpirationTime('10m')
+      .sign(privateKey);
+
+    const verified = await verifyPass23LoginIdToken(validAzp, { clientId, jwks });
+    expect(verified.sub).toBe('p23_user_azp');
   });
 });

@@ -1,12 +1,13 @@
 # @23pass/node — Official 23Pass Node.js & Edge SDK
 
-Official **Route Guard** middleware, **Action Widget** verifier, and **23Pass Login** (`"Continue with 23Pass"` OIDC + PKCE) SDK for **[23Pass](https://23pass.com.au)** — verified Australian human identity and drop-in 3FA with zero DNS changes and zero reverse proxy cutover.
+Official **23Pass Identity** Verification Sessions & Webhooks client, **Route Guard** middleware, **Action Widget** verifier, and **23Pass Login** (`"Continue with 23Pass"` OIDC + PKCE) SDK for **[23Pass](https://23pass.com.au)** — verified Australian human identity and drop-in 3FA with zero DNS changes and zero reverse proxy cutover.
 
 Works across **Node.js 18+**, **Express**, **Next.js (Node & Edge)**, **Hono**, **Cloudflare Workers**, **Cloudflare Pages Functions**, **Bun**, and **Deno** using standard Web Crypto APIs.
 
 ## Features
 
 - **Zero DNS changes:** Drop middleware into your existing app or Worker without touching nameservers or proxying customer traffic.
+- **23Pass Identity (Verification Sessions API & Signed Webhooks):** Programmable Stripe-Identity-style sessions (`createIdentitySession`, `getIdentitySession`, `listIdentitySessions`, `cancelIdentitySession`, `redactIdentitySession`) plus constant-time `X-23Pass-Signature` (`HMAC-SHA256`) webhook verification (`verify23PassWebhookSignature`).
 - **23Pass Login (OIDC + PKCE `S256`):** Built-in `createPass23LoginRequest()`, `exchangePass23LoginCode()`, `verifyPass23LoginIdToken()` (cached `RS256` JWKS verification with automatic key-rotation refresh), and `fetchPass23LoginUserInfo()`.
 - **Live Dashboard route sync:** Polls `GET /api/v1/policy` in the background with `ETag` / `304 Not Modified` caching and stale-while-error resilience on outages.
 - **Post-Quantum Cryptography (NIST FIPS 204 `ML-DSA-87`):** Verifies `/__23pass/callback` handoff tokens offline via cached RFC 9964 `AKP` JWKS with `requirePqc` enforcement and strict audience + 120 s handoff TTL validation.
@@ -136,6 +137,42 @@ if (!check.valid) {
 }
 ```
 
+### 23Pass Identity (Verification Sessions & Signed Webhooks)
+
+Create hosted or modal Australian identity verification sessions (zero stored IDs under APP 9, unlimited sessions on paid plans) and verify signed `X-23Pass-Signature` webhooks:
+
+```ts
+import {
+  createIdentitySession,
+  getIdentitySession,
+  verify23PassWebhookSignature,
+} from '@23pass/node';
+
+// 1. Create a Verification Session from your backend
+const session = await createIdentitySession({
+  secretKey: process.env.PASS23_SECRET_KEY!,
+  type: 'document_selfie', // 'document_selfie' | 'age_check' | 'bank_and_id' | 'australian_human'
+  return_url: 'https://your-app.com.au/onboarding/complete',
+  webhook_url: 'https://your-app.com.au/api/webhooks/23pass-identity',
+  client_reference_id: 'user_123',
+});
+// Redirect user to session.url, or pass { sessionId: session.id, clientSecret: session.client_secret } to @23pass/js
+
+// 2. Verify signed webhook payloads (pass raw unparsed body)
+const verified = await verify23PassWebhookSignature({
+  rawBody,
+  signatureHeader: req.headers['x-23pass-signature'] as string,
+  webhookSecret: process.env.PASS23_IDENTITY_WEBHOOK_SECRET!,
+});
+if (verified.valid && verified.event?.type === 'identity.verification_session.verified') {
+  const full = await getIdentitySession({
+    secretKey: process.env.PASS23_SECRET_KEY!,
+    sessionId: verified.event.data.object.id,
+  });
+  console.log(full.last_verification_report?.verified_user_id);
+}
+```
+
 ### 23Pass Login ("Continue with 23Pass" — OIDC + PKCE)
 
 Let verified Australians sign in passwordlessly with a 1-Tap Passkey and receive a privacy-preserving pairwise `sub` plus verified `kyc_strength` (`lite`, `standard`, or `strong`):
@@ -169,8 +206,8 @@ const result = await exchangePass23LoginCode({
 
 - **Works on any host or CDN (privacy-preserving regional & VPN detection):** On Cloudflare Workers and Pages, native `request.cf` metadata is used directly (`0 ms`). On standard origin servers (Express, Next.js, Hono, VPS, PaaS) or CDNs that do not expose network-type metadata, `@23pass/node` automatically evaluates truncated IPv4 `/24` and IPv6 `/48` prefixes with a 15-minute local LRU cache (`< 0.1 ms` warm, zero raw visitor IPs transmitted, zero lookups on public routes).
 - **Configure `trustedGeoProvider` to match your hosting stack:** Defaults to `'auto'`. Use `'edge'` on bare servers/VPS/PaaS without a CDN, `'cloudflare' | 'vercel' | 'cloudfront' | 'gcp'` behind a pinned CDN, or `'none'` to disable regional detection.
-- **Offline callback replay cache (`consumedJtis`):** When `/__23pass/callback` redeems a handoff JWT offline via cached JWKS, replay protection uses a bounded in-memory `Map` per isolate/process. Because handoff JWTs are short-lived (120 s) and bound to a single tenant audience, this protects single-instance and warm edge isolates; for strict globally-atomic single-use guarantees across fleets, use `verifyPass23Token()` (which redeems atomically via `POST /api/v1/verify`).
-- **Live Integration Status & Signed Probes:** `@23pass/node` sends `X-23Pass-SDK: @23pass/node/2.3.0` during `/api/v1/policy` syncs and answers HMAC-SHA256 authenticated `X-23Pass-Probe` challenges on `GET /__23pass/callback` so the 23Pass Dashboard **Status** tab and **Quick Start → Verify Your Integration** can cryptographically verify live deployment health (even in Monitor Mode) while silently ignoring unauthenticated probes.
+- **Pluggable Replay Store (`replayStore`) & Workers Safety:** When `/__23pass/callback` redeems a handoff JWT offline via cached JWKS, replay protection uses a bounded in-memory LRU cache by default and supports a pluggable distributed `replayStore` (e.g. Redis / Cloudflare KV / Durable Objects) for globally-atomic single-use guarantees across fleets.
+- **Live Integration Status & Signed Probes:** `@23pass/node` sends `X-23Pass-SDK: @23pass/node/2.4.0` during `/api/v1/policy` syncs and answers HMAC-SHA256 authenticated `X-23Pass-Probe` challenges on `GET /__23pass/callback` so the 23Pass Dashboard **Status** tab and **Quick Start → Verify Your Integration** can cryptographically verify live deployment health (even in Monitor Mode) while silently ignoring unauthenticated probes.
 - See [SECURITY.md](./SECURITY.md) for responsible disclosure.
 
 ## Documentation & License

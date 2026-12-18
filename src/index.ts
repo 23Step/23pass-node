@@ -3,6 +3,7 @@ import {
   createProbeChallenge,
   sealEdgeSessionToken,
   signProbeResponseProof,
+  toBase64Url,
   unsealEdgeSessionToken,
   verifyEdgeJwt,
   verifyProbeChallenge,
@@ -27,22 +28,29 @@ import {
 } from './constants.js';
 import {
   canonicalizePathname,
+  compileIpAllowlist,
+  compilePathMatcher,
   compileRouteMatcher,
+  hasSuspiciousRawPathSyntax,
   inferClaimKycStrength,
   isInteractiveIdentityLane,
   isIpInAllowlist,
   isLiteIdentityLane,
+  matchGlobPattern,
   matchesBypassPath,
   normalizeHostname,
   normalizeKycStrength,
   sanitizeRelativeNextPath,
   satisfiesIdentityStrength,
+  type CompiledIpAllowlist,
+  type CompiledPathMatcher,
 } from './route-matcher.js';
 import {
   DEFAULT_GEO_CACHE_MAX_ENTRIES,
   DEFAULT_GEO_CACHE_TTL_MS,
   DEFAULT_GEO_LOOKUP_TIMEOUT_MS,
   EdgeGeoLruCache,
+  isCloudflareWorkersRuntime,
   normalizeIpToGeoPrefix,
   resolveTrustedClientIp,
   type EdgeGeoCacheEntry,
@@ -97,17 +105,21 @@ export {
 export {
   KYC_STRENGTH_RANK,
   canonicalizePathname,
+  compileIpAllowlist,
   compilePathMatcher,
   compileRouteMatcher,
+  hasSuspiciousRawPathSyntax,
   inferClaimKycStrength,
   isInteractiveIdentityLane,
   isIpInAllowlist,
   isLiteIdentityLane,
+  matchGlobPattern,
   matchesBypassPath,
   normalizeHostname,
   normalizeKycStrength,
   sanitizeRelativeNextPath,
   satisfiesIdentityStrength,
+  type CompiledIpAllowlist,
   type CompiledPathMatcher,
   type CompiledRouteMatcher,
 } from './route-matcher.js';
@@ -158,6 +170,22 @@ export {
   type Pass23PkcePair,
   type VerifyPass23LoginIdTokenOptions,
 } from './login.js';
+export {
+  DEFAULT_IDENTITY_API_ORIGIN,
+  cancelIdentitySession,
+  createIdentitySession,
+  getIdentitySession,
+  listIdentitySessions,
+  redactIdentitySession,
+  verify23PassWebhookSignature,
+  type CreateIdentitySessionOptions,
+  type IdentityApiCallOptions,
+  type Pass23IdentityDvsMode,
+  type Pass23IdentitySession,
+  type Pass23IdentitySessionStatus,
+  type Pass23IdentitySessionType,
+  type Pass23IdentityVerificationReport,
+} from './identity.js';
 
 export interface Pass23FallbackPolicy {
   hostname: string;
@@ -250,6 +278,8 @@ export interface Pass23MiddlewareConfig {
   localOnly?: boolean;
   /** Allow non-HTTPS dev cookies on localhost (auto-detected for `localhost` / `127.0.0.1`). */
   allowInsecureLocalCookie?: boolean;
+  /** Explicitly opt in to `X-23Pass-Dev-*` test headers (defaults to `allowInsecureLocalCookie === true`). */
+  allowDevHeaders?: boolean;
   /** Trust `X-Forwarded-Host` and `X-Forwarded-Proto` when running behind a reverse proxy. */
   trustForwardedHost?: boolean;
   /**
@@ -278,8 +308,15 @@ export interface Pass23MiddlewareConfig {
    * algorithm downgrade); set `true` explicitly to fail closed even if a JWKS omits PQC keys.
    */
   requirePqc?: boolean;
+  /** Optional pluggable replay store (e.g. Redis / Cloudflare KV) for multi-instance callback JTI anti-replay. */
+  replayStore?: Pass23ReplayStore;
   /** Optional custom fetch implementation (handy for testing). */
   fetchImpl?: typeof fetch;
+}
+
+export interface Pass23ReplayStore {
+  /** Atomically records `jti` until `expUnixSec` and returns `true` only on first consumption. */
+  consumeOnce(jti: string, expUnixSec: number): Promise<boolean> | boolean;
 }
 
 export interface Pass23RequestContext {
@@ -330,6 +367,8 @@ export interface VerifyPass23TokenInput {
 interface CompiledPolicyState {
   snapshot: SdkPolicySnapshot;
   routeMatcher: ReturnType<typeof compileRouteMatcher>;
+  bypassMatcher: CompiledPathMatcher;
+  ipAllowlist: CompiledIpAllowlist;
   jwkResolver: LocalJwkResolver | null;
   auVpnAsns: Set<number>;
   allowedBotCategories: Set<string>;
@@ -805,6 +844,8 @@ function compilePolicy(snapshot: SdkPolicySnapshot, etag: string | null): Compil
   return {
     snapshot,
     routeMatcher: compileRouteMatcher(snapshot.protected_routes),
+    bypassMatcher: compilePathMatcher(snapshot.bypass_paths),
+    ipAllowlist: compileIpAllowlist(snapshot.ip_allowlist),
     jwkResolver,
     auVpnAsns: new Set<number>(snapshot.au_vpn_asns ?? []),
     allowedBotCategories: new Set<string>(
@@ -907,6 +948,118 @@ export async function verifyPass23Token(
   }
 }
 
+const MAX_CALLBACK_BODY_BYTES = 64 * 1024; // 64 KiB cap on /__23pass/callback POST body
+const MAX_LOCAL_CONSUMED_JTIS = 4096;
+const PROD_CALLBACK_STATE_COOKIE = '__Host-23pass_cb_state';
+const DEV_CALLBACK_STATE_COOKIE = '23pass_cb_state';
+const CALLBACK_STATE_TTL_SECONDS = 600;
+
+async function readBoundedTextBody(
+  request: Request,
+  maxBytes: number,
+): Promise<{ ok: true; text: string } | { ok: false; status: 413 }> {
+  const contentLength = Number.parseInt(request.headers.get('Content-Length') ?? '', 10);
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    return { ok: false, status: 413 };
+  }
+  if (!request.body) {
+    const raw = await request.text().catch(() => '');
+    return new TextEncoder().encode(raw).byteLength <= maxBytes
+      ? { ok: true, text: raw }
+      : { ok: false, status: 413 };
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, status: 413 };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, text: new TextDecoder().decode(merged) };
+}
+
+async function signCallbackStateCookie(
+  secret: string,
+  expectedHost: string,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<string> {
+  const nonceBytes = new Uint8Array(16);
+  crypto.getRandomValues(nonceBytes);
+  const nonce = toBase64Url(nonceBytes);
+  const exp = nowSec + CALLBACK_STATE_TTL_SECONDS;
+  const payload = `v1.${nonce}.${exp}`;
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    enc.encode(`cb_state:${normalizeHostname(expectedHost)}:${payload}`),
+  );
+  return `${payload}.${toBase64Url(new Uint8Array(sig))}`;
+}
+
+async function verifyCallbackStateCookie(
+  rawCookieVal: string,
+  secret: string,
+  expectedHost: string,
+  nowSec = Math.floor(Date.now() / 1000),
+): Promise<boolean> {
+  const parts = rawCookieVal.trim().split('.');
+  if (parts.length !== 4 || parts[0] !== 'v1') return false;
+  const [, nonce, expStr, sigB64] = parts;
+  if (!nonce || !expStr || !sigB64 || !/^\d+$/.test(expStr)) return false;
+  const exp = Number.parseInt(expStr, 10);
+  if (!Number.isFinite(exp) || exp < nowSec || exp > nowSec + CALLBACK_STATE_TTL_SECONDS + 60) {
+    return false;
+  }
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const expectedSig = toBase64Url(
+    new Uint8Array(
+      await crypto.subtle.sign(
+        'HMAC',
+        key,
+        enc.encode(`cb_state:${normalizeHostname(expectedHost)}:v1.${nonce}.${expStr}`),
+      ),
+    ),
+  );
+  if (expectedSig.length !== sigB64.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expectedSig.length; i++) {
+    diff |= expectedSig.charCodeAt(i) ^ sigB64.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 /**
  * Stateful Route Guard engine:
  * - Syncs route & policy configuration live from the 23Pass Dashboard (`GET /api/v1/policy` + `ETag`)
@@ -925,6 +1078,8 @@ export class Pass23Guard {
   private readonly geoCache: EdgeGeoLruCache;
   private compiled: CompiledPolicyState | null = null;
   private inflightSync: Promise<CompiledPolicyState | null> | null = null;
+  private syncFailureCount = 0;
+  private nextSyncAllowedAtMs = 0;
   private readonly consumedJtis = new Map<string, number>();
 
   constructor(config: Pass23MiddlewareConfig) {
@@ -952,11 +1107,20 @@ export class Pass23Guard {
     }
   }
 
-  private recordAndCheckReplay(jti: string, expUnixSec: number): boolean {
+  private async recordAndCheckReplay(jti: string, expUnixSec: number): Promise<boolean> {
+    if (this.config.replayStore) {
+      return Boolean(await this.config.replayStore.consumeOnce(jti, expUnixSec));
+    }
     const nowSec = Math.floor(Date.now() / 1000);
-    if (this.consumedJtis.size > 4096) {
+    if (this.consumedJtis.size >= MAX_LOCAL_CONSUMED_JTIS) {
       for (const [k, exp] of this.consumedJtis.entries()) {
         if (exp <= nowSec) this.consumedJtis.delete(k);
+      }
+      // Strictly bound memory even if all entries are unexpired (FIFO oldest eviction)
+      while (this.consumedJtis.size >= MAX_LOCAL_CONSUMED_JTIS) {
+        const oldest = this.consumedJtis.keys().next().value;
+        if (oldest === undefined) break;
+        this.consumedJtis.delete(oldest);
       }
     }
     if (this.consumedJtis.has(jti)) {
@@ -998,13 +1162,18 @@ export class Pass23Guard {
     if (!force && this.compiled && now - this.compiled.fetchedAtMs < this.syncIntervalMs) {
       return this.compiled;
     }
-    if (this.inflightSync) {
+    if (!force && this.nextSyncAllowedAtMs > now) {
+      return this.compiled;
+    }
+    const inWorkers = isCloudflareWorkersRuntime();
+    if (!inWorkers && this.inflightSync) {
       return this.inflightSync;
     }
 
-    this.inflightSync = (async () => {
+    const runSync = async (): Promise<CompiledPolicyState | null> => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), this.fetchTimeoutMs);
+      const fetchFn = this.fetchImpl;
       try {
         const headers: Record<string, string> = {
           Authorization: `Bearer ${this.config.secretKey}`,
@@ -1014,35 +1183,58 @@ export class Pass23Guard {
         if (this.compiled?.etag) {
           headers['If-None-Match'] = this.compiled.etag;
         }
-        const res = await this.fetchImpl(`${this.authOrigin}/api/v1/policy`, {
+        const res = await fetchFn(`${this.authOrigin}/api/v1/policy`, {
           method: 'GET',
           headers,
           signal: controller.signal,
         });
         if (res.status === 304 && this.compiled) {
-          this.compiled.fetchedAtMs = Date.now();
+          this.syncFailureCount = 0;
+          this.nextSyncAllowedAtMs = 0;
+          // Add ±10% jitter to avoid thundering-herd re-polls across fleets
+          const jitterMs = Math.floor((Math.random() - 0.5) * this.syncIntervalMs * 0.2);
+          this.compiled.fetchedAtMs = Date.now() + jitterMs;
           return this.compiled;
         }
         if (!res.ok) {
+          this.recordSyncFailure();
           return this.compiled;
         }
         const raw = await res.json();
         const parsed = parseSdkPolicySnapshot(raw);
         if (!parsed) {
+          this.recordSyncFailure();
           return this.compiled;
         }
+        this.syncFailureCount = 0;
+        this.nextSyncAllowedAtMs = 0;
         this.compiled = compilePolicy(parsed, res.headers.get('ETag'));
         return this.compiled;
       } catch {
+        this.recordSyncFailure();
         // Stale-while-error: continue using last known good policy during any 23Pass outage
         return this.compiled;
       } finally {
         clearTimeout(timer);
-        this.inflightSync = null;
+        if (!inWorkers) {
+          this.inflightSync = null;
+        }
       }
-    })();
+    };
 
+    if (inWorkers) {
+      return runSync();
+    }
+
+    this.inflightSync = runSync();
     return this.inflightSync;
+  }
+
+  private recordSyncFailure(): void {
+    this.syncFailureCount = Math.min(this.syncFailureCount + 1, 6);
+    const backoffMs = Math.min(5_000 * Math.pow(2, this.syncFailureCount - 1), 60_000);
+    const jitterMs = Math.floor(Math.random() * 1_000);
+    this.nextSyncAllowedAtMs = Date.now() + backoffMs + jitterMs;
   }
 
   private async lookupEdgeGeo(
@@ -1056,9 +1248,10 @@ export class Pass23Guard {
     return this.geoCache.getOrLoad(prefix, async () => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), this.geoLookupTimeoutMs);
+      const fetchFn = this.fetchImpl;
       try {
         const origin = normalizeOrigin(policy.snapshot.auth_origin || this.authOrigin);
-        const res = await this.fetchImpl(`${origin}/api/v1/geo`, {
+        const res = await fetchFn(`${origin}/api/v1/geo`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${geoToken}`,
@@ -1250,20 +1443,33 @@ export class Pass23Guard {
 
     if (method === 'POST') {
       const ct = (request.headers.get('Content-Type') ?? '').toLowerCase();
-      if (ct.includes('application/x-www-form-urlencoded')) {
-        const form = new URLSearchParams(await request.text());
-        token = form.get(CALLBACK_TOKEN_PARAM)?.trim() || token;
-        nextPath = sanitizeRelativeNextPath(form.get(CALLBACK_NEXT_PARAM) || nextPath);
-        bodyMode = form.get('mode')?.trim() || undefined;
-      } else if (ct.includes('application/json')) {
-        const body = (await request.json().catch(() => null)) as {
-          pass_token?: string;
-          next?: string;
-          mode?: string;
-        } | null;
-        token = body?.pass_token?.trim() || token;
-        nextPath = sanitizeRelativeNextPath(body?.next || nextPath);
-        bodyMode = body?.mode?.trim() || undefined;
+      if (ct.includes('application/x-www-form-urlencoded') || ct.includes('application/json')) {
+        const bodyRead = await readBoundedTextBody(request, MAX_CALLBACK_BODY_BYTES);
+        if (!bodyRead.ok) {
+          return Response.json(
+            { error: 'payload_too_large', message: 'Callback request body exceeds 64 KB limit.' },
+            { status: 413, headers: { 'Cache-Control': 'no-store' } },
+          );
+        }
+        if (ct.includes('application/x-www-form-urlencoded')) {
+          const form = new URLSearchParams(bodyRead.text);
+          token = form.get(CALLBACK_TOKEN_PARAM)?.trim() || token;
+          nextPath = sanitizeRelativeNextPath(form.get(CALLBACK_NEXT_PARAM) || nextPath);
+          bodyMode = form.get('mode')?.trim() || undefined;
+        } else {
+          let body: { pass_token?: string; next?: string; mode?: string } | null = null;
+          try {
+            const parsed = JSON.parse(bodyRead.text) as unknown;
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              body = parsed as { pass_token?: string; next?: string; mode?: string };
+            }
+          } catch {
+            body = null;
+          }
+          token = body?.pass_token?.trim() || token;
+          nextPath = sanitizeRelativeNextPath(body?.next || nextPath);
+          bodyMode = body?.mode?.trim() || undefined;
+        }
       }
     }
 
@@ -1273,6 +1479,41 @@ export class Pass23Guard {
 
     const expectedHost = policy.snapshot.hostname;
     const expectedIssuer = normalizeOrigin(policy.snapshot.auth_origin || this.authOrigin);
+    const insecureLocal =
+      this.config.allowInsecureLocalCookie === true ||
+      (url.protocol === 'http:' && isLocalHostname(url.host));
+
+    // If a callback state cookie is present on the browser request, verify its HMAC & expiry
+    const reqCookies = parseCookies(request.headers.get('Cookie'));
+    const rawStateCookie =
+      reqCookies.get(PROD_CALLBACK_STATE_COOKIE) ??
+      (insecureLocal ? reqCookies.get(DEV_CALLBACK_STATE_COOKIE) : undefined);
+    const stateClearHeaders: string[] = [];
+    if (reqCookies.has(PROD_CALLBACK_STATE_COOKIE)) {
+      stateClearHeaders.push(
+        `${PROD_CALLBACK_STATE_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure`,
+      );
+    }
+    if (reqCookies.has(DEV_CALLBACK_STATE_COOKIE)) {
+      stateClearHeaders.push(
+        `${DEV_CALLBACK_STATE_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax`,
+      );
+    }
+    if (rawStateCookie !== undefined) {
+      const stateOk = await verifyCallbackStateCookie(
+        rawStateCookie,
+        this.cookieSecret,
+        expectedHost,
+      );
+      if (!stateOk) {
+        const errHeaders = new Headers({ 'Cache-Control': 'no-store' });
+        for (const clr of stateClearHeaders) errHeaders.append('Set-Cookie', clr);
+        return Response.json(
+          { error: 'Invalid or expired callback state cookie', code: 'invalid_callback_state' },
+          { status: 403, headers: errHeaders },
+        );
+      }
+    }
 
     let claims: Pass23EdgeJwtClaims | null = null;
 
@@ -1302,7 +1543,7 @@ export class Pass23Guard {
           { status: 403, headers: { 'Cache-Control': 'no-store' } },
         );
       }
-      if (!this.recordAndCheckReplay(localCheck.claims.jti, localCheck.claims.exp)) {
+      if (!(await this.recordAndCheckReplay(localCheck.claims.jti, localCheck.claims.exp))) {
         return Response.json(
           { error: 'This 23Pass handoff token has already been redeemed', code: 'token_replayed' },
           { status: 403, headers: { 'Cache-Control': 'no-store' } },
@@ -1470,9 +1711,6 @@ export class Pass23Guard {
       );
     }
 
-    const insecureLocal =
-      this.config.allowInsecureLocalCookie === true ||
-      (url.protocol === 'http:' && isLocalHostname(url.host));
     const cookieName = insecureLocal ? DEV_SESSION_COOKIE_NAME : SESSION_COOKIE_NAME;
     const cookieAttrs = [
       `${cookieName}=${sealed}`,
@@ -1483,13 +1721,18 @@ export class Pass23Guard {
       ...(insecureLocal ? [] : ['Secure']),
     ].join('; ');
 
+    const cbResHeaders = new Headers({
+      Location: nextPath,
+      'Cache-Control': 'no-store',
+    });
+    cbResHeaders.append('Set-Cookie', cookieAttrs);
+    for (const clr of stateClearHeaders) {
+      cbResHeaders.append('Set-Cookie', clr);
+    }
+
     return new Response(null, {
       status: method === 'POST' ? 303 : 302,
-      headers: {
-        Location: nextPath,
-        'Set-Cookie': cookieAttrs,
-        'Cache-Control': 'no-store',
-      },
+      headers: cbResHeaders,
     });
   }
 
@@ -1497,12 +1740,13 @@ export class Pass23Guard {
     request: CloudflareIncomingRequest,
     options?: Pass23EvaluateOptions,
   ): Promise<Pass23EvaluationOutcome> {
-    const rawUrl = new URL(request.url);
     const method = request.method.toUpperCase();
     const policy = await this.ensurePolicy(options?.waitUntil);
     const effectiveFailOpen = this.config.failOpen ?? policy?.snapshot.fail_open ?? false;
+    // CRIT-10: Never auto-enable X-23Pass-Dev-* headers purely from a localhost Host header;
+    // require explicit allowInsecureLocalCookie: true or allowDevHeaders: true.
     const allowDevHeaders =
-      this.config.allowInsecureLocalCookie === true || isLocalHostname(rawUrl.host);
+      this.config.allowDevHeaders === true || this.config.allowInsecureLocalCookie === true;
     const trustedGeoProvider: TrustedGeoProvider = this.config.trustedGeoProvider ?? 'auto';
     const geo = extractClientGeo(request, allowDevHeaders, trustedGeoProvider, options?.peerIp);
     const trustForwardedHost = options?.trustForwardedHost ?? this.config.trustForwardedHost ?? false;
@@ -1594,8 +1838,9 @@ export class Pass23Guard {
     }
     const routeLabel = matchedRule?.pattern ?? '/*';
 
-    // 3. Bypass paths & IP allowlist
-    if (matchesBypassPath(canonicalPath, snap.bypass_paths)) {
+    // 3. Pre-compiled bypass paths & IP allowlist (O(1) per-request check).
+    // Refuse bypass_paths whenever raw `url.pathname` contains traversal / encoded separators (`..`, `\`, `;`, `%2e`, `%2f`, `%5c`).
+    if (!hasSuspiciousRawPathSyntax(url.pathname) && policy.bypassMatcher.matches(canonicalPath)) {
       return {
         action: 'allow',
         context: {
@@ -1607,7 +1852,7 @@ export class Pass23Guard {
         },
       };
     }
-    if (geo.clientIp && isIpInAllowlist(geo.clientIp, snap.ip_allowlist)) {
+    if (geo.clientIp && policy.ipAllowlist.matches(geo.clientIp)) {
       return {
         action: 'allow',
         context: {
@@ -1695,7 +1940,8 @@ export class Pass23Guard {
       const isBreakGlass = isBreakGlassSessionLane(claims.kyc_lane);
       if (
         (!isInteractiveSessionLane(claims.kyc_lane) && !isBreakGlass) ||
-        claims.token_use === 'sdk_action'
+        claims.token_use === 'sdk_action' ||
+        claims.token_use === 'callback'
       ) {
         return null;
       }
@@ -1720,7 +1966,8 @@ export class Pass23Guard {
         if (
           !Array.isArray(claims.allowed_routes) ||
           claims.allowed_routes.length === 0 ||
-          !matchesBypassPath(canonicalPath, claims.allowed_routes)
+          hasSuspiciousRawPathSyntax(url.pathname) ||
+          !compilePathMatcher(claims.allowed_routes, { caseInsensitive: true }).matches(canonicalPath)
         ) {
           return null;
         }
@@ -1938,6 +2185,20 @@ export class Pass23Guard {
       for (const clearCookie of revokedCookieClearHeaders) {
         headers.append('Set-Cookie', clearCookie);
       }
+      // Bind browser `/verify` redirect to a short-lived HMAC-signed SameSite=Lax HttpOnly state cookie
+      const cbStateValue = await signCallbackStateCookie(this.cookieSecret, snap.hostname);
+      const stateCookieName = allowDevSessionCookie
+        ? DEV_CALLBACK_STATE_COOKIE
+        : PROD_CALLBACK_STATE_COOKIE;
+      const stateCookieAttrs = [
+        `${stateCookieName}=${cbStateValue}`,
+        'Path=/',
+        `Max-Age=${CALLBACK_STATE_TTL_SECONDS}`,
+        'HttpOnly',
+        'SameSite=Lax',
+        ...(allowDevSessionCookie ? [] : ['Secure']),
+      ].join('; ');
+      headers.append('Set-Cookie', stateCookieAttrs);
       return {
         action: 'respond',
         response: new Response(null, {
@@ -1990,6 +2251,7 @@ interface CachedGuardEntry {
   guard: Pass23Guard;
   fetchImpl?: typeof fetch;
   fallbackPolicy?: Pass23FallbackPolicy;
+  replayStore?: Pass23ReplayStore;
 }
 
 function getOrCreateCachedGuard(
@@ -2008,19 +2270,22 @@ function getOrCreateCachedGuard(
     config.policyFetchTimeoutMs ?? null,
     config.localOnly ?? false,
     config.allowInsecureLocalCookie ?? false,
+    config.allowDevHeaders ?? false,
     config.trustForwardedHost ?? false,
     config.trustedGeoProvider ?? 'auto',
     config.geoLookup ?? true,
     config.geoLookupTimeoutMs ?? null,
     config.geoCacheTtlMs ?? null,
     config.geoCacheMaxEntries ?? null,
+    config.requirePqc ?? null,
     config.fallbackPolicy?.hostname ?? '',
   ]);
   const existing = cache.get(key);
   if (
     existing &&
     existing.fetchImpl === config.fetchImpl &&
-    existing.fallbackPolicy === config.fallbackPolicy
+    existing.fallbackPolicy === config.fallbackPolicy &&
+    existing.replayStore === config.replayStore
   ) {
     return existing.guard;
   }
@@ -2035,6 +2300,7 @@ function getOrCreateCachedGuard(
     guard,
     fetchImpl: config.fetchImpl,
     fallbackPolicy: config.fallbackPolicy,
+    replayStore: config.replayStore,
   });
   return guard;
 }
@@ -2110,12 +2376,20 @@ export function createCloudflareWorkerHandler<Env = Record<string, unknown>>(
         return appendClearCookiesToResponse(res, result.clearCookies);
       }
 
+      // HIGH-23: Unconditionally strip ALL incoming X-23Pass-* headers before forwarding upstream
+      // so client-spoofed context headers can never reach origin servers.
+      const headers = new Headers(request.headers);
+      const toStrip: string[] = [];
+      headers.forEach((_val, key) => {
+        if (key.toLowerCase().startsWith('x-23pass-')) {
+          toStrip.push(key);
+        }
+      });
+      for (const key of toStrip) {
+        headers.delete(key);
+      }
+
       if (options.forwardContextHeaders) {
-        const headers = new Headers(request.headers);
-        headers.delete(PASS23_HEADERS.USER_ID);
-        headers.delete(PASS23_HEADERS.LANE);
-        headers.delete(PASS23_HEADERS.STRENGTH);
-        headers.delete(PASS23_HEADERS.HARDWARE_KEY);
         headers.set(PASS23_HEADERS.VERIFIED, result.context.verified ? '1' : '0');
         headers.set(PASS23_HEADERS.DECISION, result.context.decision);
         headers.set(PASS23_HEADERS.COUNTRY, result.context.country);
@@ -2124,11 +2398,21 @@ export function createCloudflareWorkerHandler<Env = Record<string, unknown>>(
         if (result.context.lane) headers.set(PASS23_HEADERS.LANE, result.context.lane);
         if (result.context.strength) headers.set(PASS23_HEADERS.STRENGTH, result.context.strength);
         if (result.context.hardwareKeyVerified) headers.set(PASS23_HEADERS.HARDWARE_KEY, 'true');
-        const res = await upstreamFetch(new Request(request, { headers }));
-        return appendClearCookiesToResponse(res, result.clearCookies);
+        if (result.context.breakGlassCode) {
+          headers.set(PASS23_HEADERS.BREAK_GLASS_CODE, result.context.breakGlassCode);
+        }
+        if (result.context.decision === 'monitor_would_gate') {
+          headers.set(PASS23_HEADERS.MONITOR_WOULD_GATE, '1');
+        }
+        if (result.context.failOpenState) {
+          headers.set(PASS23_HEADERS.FAIL_OPEN, result.context.failOpenState);
+        }
+        if (result.context.failOpenReason) {
+          headers.set(PASS23_HEADERS.FAIL_OPEN_REASON, result.context.failOpenReason);
+        }
       }
 
-      const res = await upstreamFetch(request);
+      const res = await upstreamFetch(new Request(request, { headers }));
       return appendClearCookiesToResponse(res, result.clearCookies);
     },
   };
@@ -2170,16 +2454,27 @@ export function createCloudflarePagesMiddleware<Env = Record<string, unknown>>(
 export function createNextMiddleware(config: Pass23MiddlewareConfig) {
   const guard = new Pass23Guard(config);
   return async function pass23NextMiddleware(
-    request: CloudflareIncomingRequest,
+    request: CloudflareIncomingRequest & { ip?: string },
     event?: { waitUntil?: (promise: Promise<unknown>) => void },
   ): Promise<Response | undefined> {
     const waitUntil =
       event && typeof event.waitUntil === 'function'
         ? (promise: Promise<unknown>) => event.waitUntil!(promise)
         : undefined;
-    const result = await guard.evaluateRequest(request, { waitUntil });
+    const peerIp =
+      typeof request.ip === 'string' && request.ip.trim().length > 0
+        ? request.ip.trim()
+        : undefined;
+    const result = await guard.evaluateRequest(request, { waitUntil, peerIp });
     if (result.action === 'respond') {
       return result.response;
+    }
+    if (result.clearCookies && result.clearCookies.length > 0) {
+      const headers = new Headers({ 'x-middleware-next': '1' });
+      for (const clearCookie of result.clearCookies) {
+        headers.append('Set-Cookie', clearCookie);
+      }
+      return new Response(null, { status: 200, headers });
     }
     return undefined;
   };
@@ -2279,8 +2574,16 @@ export function createExpressMiddleware(config: Pass23MiddlewareConfig) {
     next: (err?: unknown) => void,
   ): Promise<void> {
     try {
-      const host = String(req.headers['x-forwarded-host'] ?? req.headers['host'] ?? 'localhost');
-      const proto = String(req.headers['x-forwarded-proto'] ?? req.protocol ?? 'https');
+      // CRIT-10: Never trust raw x-forwarded-host / x-forwarded-proto directly here;
+      // build webReq from `req.headers['host']` and `req.protocol` so `resolveEffectiveRequestUrl`
+      // enforces `trustForwardedHost` safely.
+      const rawHostHeader = req.headers['host'];
+      const hostCandidate = (
+        Array.isArray(rawHostHeader) ? (rawHostHeader[0] ?? '') : (rawHostHeader ?? '')
+      ).trim();
+      const host = isSafeHostHeader(hostCandidate) ? hostCandidate : 'localhost';
+      const rawProto = (req.protocol ?? 'https').trim().toLowerCase();
+      const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
       const reqPath = req.originalUrl || req.url || '/';
       const headers = new Headers();
       for (const [k, v] of Object.entries(req.headers)) {
@@ -2288,9 +2591,23 @@ export function createExpressMiddleware(config: Pass23MiddlewareConfig) {
         else if (Array.isArray(v) && v.length > 0) headers.set(k, v.join(', '));
       }
       const method = (req.method ?? 'GET').toUpperCase();
+      const pathnameOnly = reqPath.split('?')[0] || '/';
       let body: string | undefined;
-      if (method === 'POST' && req.body && typeof req.body === 'object') {
-        body = JSON.stringify(req.body);
+      // Only serialize req.body on the dedicated /__23pass/callback endpoint (never on normal app POSTs!)
+      if (
+        method === 'POST' &&
+        canonicalizePathname(pathnameOnly) === CALLBACK_PATH &&
+        req.body &&
+        typeof req.body === 'object'
+      ) {
+        const serialized = JSON.stringify(req.body);
+        if (serialized.length > MAX_CALLBACK_BODY_BYTES) {
+          res.statusCode = 413;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ error: 'Callback request body exceeds 64 KiB limit' }));
+          return;
+        }
+        body = serialized;
         headers.set('content-type', 'application/json');
       }
       const webReq = new Request(`${proto}://${host}${reqPath}`, {

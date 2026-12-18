@@ -22,17 +22,38 @@ export const PQC_SESSION_TOKEN_PREFIX = 'v2pqc.';
 const HKDF_SALT = encoder.encode('23pass-pqc-edge-session-v2');
 const AES_GCM_IV_BYTES = 12;
 
+const MAX_DERIVED_KEY_CACHE = 1024;
 const derivedKeyCache = new Map<string, CryptoKey>();
+const MAX_KEYLESS_PQC_CANDIDATES = 2;
+const HAS_NODE_BUFFER = typeof Buffer !== 'undefined' && typeof Buffer.from === 'function';
+const BASE64URL_RE = /^[A-Za-z0-9_-]*$/;
 
 export function toBase64Url(bytes: Uint8Array): string {
+  if (HAS_NODE_BUFFER) {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64url');
+  }
+  const CHUNK = 8192;
   let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]!);
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    const slice = bytes.subarray(i, Math.min(i + CHUNK, bytes.length));
+    binary += String.fromCharCode(...slice);
   }
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 export function fromBase64Url(input: string): Uint8Array {
+  if (
+    typeof input !== 'string' ||
+    input.length === 0 ||
+    input.length % 4 === 1 ||
+    !BASE64URL_RE.test(input)
+  ) {
+    throw new Error('Invalid base64url encoding');
+  }
+  if (HAS_NODE_BUFFER) {
+    const buf = Buffer.from(input, 'base64url');
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
   const padded =
     input.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (input.length % 4)) % 4);
   const binary = atob(padded);
@@ -111,7 +132,7 @@ export function createCachedLocalJwkSet(jwks: JSONWebKeySet): LocalJwkResolver {
       if (parsed) {
         pqcKeys.push(parsed);
         if (parsed.kid) {
-          pqcKeysByKid.set(parsed.kid, parsed);
+          pqcKeysByKid.set(`${parsed.alg}:${parsed.kid}`, parsed);
         }
       }
     } else {
@@ -374,10 +395,11 @@ export async function verifyEdgeJwt(
 
   let protectedHeader: Record<string, unknown>;
   try {
-    protectedHeader = JSON.parse(decoder.decode(fromBase64Url(headerB64))) as Record<
-      string,
-      unknown
-    >;
+    const parsedHeader = JSON.parse(decoder.decode(fromBase64Url(headerB64))) as unknown;
+    if (!parsedHeader || typeof parsedHeader !== 'object' || Array.isArray(parsedHeader)) {
+      return { valid: false, code: 'malformed', message: 'Invalid JWT protected header' };
+    }
+    protectedHeader = parsedHeader as Record<string, unknown>;
   } catch {
     return { valid: false, code: 'malformed', message: 'Invalid JWT protected header' };
   }
@@ -400,13 +422,16 @@ export async function verifyEdgeJwt(
     const candidates: CachedPqcPublicKey[] = [];
 
     if (kid) {
-      const byKid = resolver.pqcKeysByKid.get(kid);
+      const byKid = resolver.pqcKeysByKid.get(`${alg}:${kid}`);
       if (byKid && byKid.alg === alg) {
         candidates.push(byKid);
       }
     } else {
       for (const k of resolver.pqcKeys) {
-        if (k.alg === alg) candidates.push(k);
+        if (k.alg === alg) {
+          candidates.push(k);
+          if (candidates.length >= MAX_KEYLESS_PQC_CANDIDATES) break;
+        }
       }
     }
 
@@ -453,7 +478,11 @@ export async function verifyEdgeJwt(
 
     let payload: Record<string, unknown>;
     try {
-      payload = JSON.parse(decoder.decode(fromBase64Url(payloadB64))) as Record<string, unknown>;
+      const parsedPayload = JSON.parse(decoder.decode(fromBase64Url(payloadB64))) as unknown;
+      if (!parsedPayload || typeof parsedPayload !== 'object' || Array.isArray(parsedPayload)) {
+        return { valid: false, code: 'malformed', message: 'Invalid JWT JSON payload' };
+      }
+      payload = parsedPayload as Record<string, unknown>;
     } catch {
       return { valid: false, code: 'malformed', message: 'Invalid JWT JSON payload' };
     }
@@ -519,18 +548,31 @@ export function isPqcSealedSessionToken(token: string): boolean {
   return token.startsWith(PQC_SESSION_TOKEN_PREFIX);
 }
 
+const MIN_MASTER_SECRET_LENGTH = 16;
+
 async function deriveTenantAesKey(
   masterSecret: string,
   tenantHostname: string,
 ): Promise<CryptoKey> {
+  if (typeof masterSecret !== 'string' || masterSecret.trim().length < MIN_MASTER_SECRET_LENGTH) {
+    throw new Error(
+      `Master cookie secret must be at least ${MIN_MASTER_SECRET_LENGTH} characters`,
+    );
+  }
   const aud = normalizeHostname(tenantHostname);
-  const cacheKey = `${aud}\0${masterSecret}`;
+  const secretBytes = encoder.encode(masterSecret);
+  const fingerprintBuf = await crypto.subtle.digest('SHA-256', secretBytes);
+  const cacheKey = `${aud}\0${toBase64Url(new Uint8Array(fingerprintBuf))}`;
   const cached = derivedKeyCache.get(cacheKey);
-  if (cached) return cached;
+  if (cached) {
+    derivedKeyCache.delete(cacheKey);
+    derivedKeyCache.set(cacheKey, cached);
+    return cached;
+  }
 
   const baseKey = await crypto.subtle.importKey(
     'raw',
-    encoder.encode(masterSecret),
+    secretBytes,
     'HKDF',
     false,
     ['deriveKey'],
@@ -549,8 +591,9 @@ async function deriveTenantAesKey(
     ['encrypt', 'decrypt'],
   );
 
-  if (derivedKeyCache.size > 128) {
-    derivedKeyCache.clear();
+  if (derivedKeyCache.size >= MAX_DERIVED_KEY_CACHE) {
+    const oldest = derivedKeyCache.keys().next().value;
+    if (oldest !== undefined) derivedKeyCache.delete(oldest);
   }
   derivedKeyCache.set(cacheKey, aesKey);
   return aesKey;
@@ -701,7 +744,11 @@ export async function unsealEdgeSessionToken(
 
   let payload: Record<string, unknown>;
   try {
-    payload = JSON.parse(decoder.decode(plaintext)) as Record<string, unknown>;
+    const parsedPayload = JSON.parse(decoder.decode(plaintext)) as unknown;
+    if (!parsedPayload || typeof parsedPayload !== 'object' || Array.isArray(parsedPayload)) {
+      return { valid: false, code: 'malformed', message: 'Invalid JSON inside v2pqc session' };
+    }
+    payload = parsedPayload as Record<string, unknown>;
   } catch {
     return { valid: false, code: 'malformed', message: 'Invalid JSON inside v2pqc session' };
   }
@@ -874,14 +921,30 @@ export async function unsealEdgeSessionToken(
 const PROBE_MAX_CLOCK_SKEW_SEC = 300;
 const PROBE_NONCE_RE = /^[A-Za-z0-9_-]{16,64}$/;
 
+const probeHmacKeyCache = new Map<string, Promise<CryptoKey>>();
+
 async function importProbeHmacKey(secretKey: string): Promise<CryptoKey> {
-  return crypto.subtle.importKey(
-    'raw',
-    encoder.encode(secretKey),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign', 'verify'],
-  );
+  const secretBytes = encoder.encode(secretKey);
+  const fingerprintBuf = await crypto.subtle.digest('SHA-256', secretBytes);
+  const cacheKey = toBase64Url(new Uint8Array(fingerprintBuf));
+  let cached = probeHmacKeyCache.get(cacheKey);
+  if (cached) {
+    probeHmacKeyCache.delete(cacheKey);
+    probeHmacKeyCache.set(cacheKey, cached);
+    return cached;
+  }
+  if (probeHmacKeyCache.size >= 32) {
+    const oldest = probeHmacKeyCache.keys().next().value;
+    if (oldest !== undefined) probeHmacKeyCache.delete(oldest);
+  }
+  cached = crypto.subtle
+    .importKey('raw', secretBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify'])
+    .catch((err) => {
+      probeHmacKeyCache.delete(cacheKey);
+      throw err;
+    });
+  probeHmacKeyCache.set(cacheKey, cached);
+  return cached;
 }
 
 /**

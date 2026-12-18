@@ -1,6 +1,7 @@
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from 'jose';
 import { PASS23_DEFAULT_AUTH_ORIGIN } from './constants.js';
 import { toBase64Url } from './crypto.js';
+import { isCloudflareWorkersRuntime } from './geo-ip.js';
 import { normalizeKycStrength, satisfiesIdentityStrength } from './route-matcher.js';
 import type { KycStrength } from './types.js';
 
@@ -145,10 +146,18 @@ export interface FetchPass23LoginUserInfoOptions {
 }
 
 const OIDC_JWKS_CACHE_TTL_MS = 5 * 60_000;
+const OIDC_JWKS_FORCE_REFRESH_COOLDOWN_MS = 60_000;
+const OIDC_JWKS_MAX_ISSUERS = 32;
 const oidcJwksCache = new Map<
   string,
-  { jwks: JSONWebKeySet; resolver: ReturnType<typeof createLocalJWKSet>; fetchedAt: number }
+  {
+    jwks: JSONWebKeySet;
+    resolver: ReturnType<typeof createLocalJWKSet>;
+    fetchedAt: number;
+    lastForcedRefreshAt: number;
+  }
 >();
+const oidcJwksInflight = new Map<string, Promise<ReturnType<typeof createLocalJWKSet>>>();
 
 function normalizeIssuer(raw?: string): string {
   return (raw || PASS23_DEFAULT_AUTH_ORIGIN).trim().replace(/\/+$/, '');
@@ -197,30 +206,70 @@ async function getOidcJwksResolver(
   const now = Date.now();
   const cached = oidcJwksCache.get(issuer);
   if (!forceRefresh && cached && now - cached.fetchedAt < OIDC_JWKS_CACHE_TTL_MS) {
+    oidcJwksCache.delete(issuer);
+    oidcJwksCache.set(issuer, cached);
     return cached.resolver;
   }
-  const jwksUrl = `${issuer}/.well-known/oidc-jwks.json`;
-  const res = await fetchWithTimeout(
-    jwksUrl,
-    { method: 'GET', headers: { Accept: 'application/json' } },
-    timeoutMs,
-    fetchImpl,
-  );
-  if (!res.ok) {
-    throw new Error(`Failed to fetch 23Pass OIDC JWKS from ${jwksUrl} (HTTP ${res.status})`);
+  // Allow immediate first refresh on real key rotation, then enforce 60s anti-storm cooldown
+  if (
+    forceRefresh &&
+    cached &&
+    cached.lastForcedRefreshAt > 0 &&
+    now - cached.lastForcedRefreshAt < OIDC_JWKS_FORCE_REFRESH_COOLDOWN_MS
+  ) {
+    return cached.resolver;
   }
-  const jwks = (await res.json()) as JSONWebKeySet;
-  if (!jwks || !Array.isArray(jwks.keys)) {
-    throw new Error('23Pass OIDC JWKS response is malformed');
+
+  const runFetch = async (): Promise<ReturnType<typeof createLocalJWKSet>> => {
+    const jwksUrl = `${issuer}/.well-known/oidc-jwks.json`;
+    const res = await fetchWithTimeout(
+      jwksUrl,
+      { method: 'GET', headers: { Accept: 'application/json' } },
+      timeoutMs,
+      fetchImpl,
+    );
+    if (!res.ok) {
+      throw new Error(`Failed to fetch 23Pass OIDC JWKS from ${jwksUrl} (HTTP ${res.status})`);
+    }
+    const jwks = (await res.json()) as JSONWebKeySet;
+    if (!jwks || !Array.isArray(jwks.keys)) {
+      throw new Error('23Pass OIDC JWKS response is malformed');
+    }
+    const resolver = createLocalJWKSet(jwks);
+    if (!oidcJwksCache.has(issuer) && oidcJwksCache.size >= OIDC_JWKS_MAX_ISSUERS) {
+      const oldest = oidcJwksCache.keys().next().value;
+      if (oldest !== undefined) oidcJwksCache.delete(oldest);
+    }
+    const doneAt = Date.now();
+    oidcJwksCache.delete(issuer);
+    oidcJwksCache.set(issuer, {
+      jwks,
+      resolver,
+      fetchedAt: doneAt,
+      lastForcedRefreshAt: forceRefresh ? doneAt : (cached?.lastForcedRefreshAt ?? 0),
+    });
+    return resolver;
+  };
+
+  if (isCloudflareWorkersRuntime()) {
+    return runFetch();
   }
-  const resolver = createLocalJWKSet(jwks);
-  oidcJwksCache.set(issuer, { jwks, resolver, fetchedAt: now });
-  return resolver;
+
+  const inflightKey = `${issuer}:${forceRefresh ? 'force' : 'normal'}`;
+  const existing = oidcJwksInflight.get(inflightKey);
+  if (existing) return existing;
+
+  const pending = runFetch().finally(() => {
+    oidcJwksInflight.delete(inflightKey);
+  });
+  oidcJwksInflight.set(inflightKey, pending);
+  return pending;
 }
 
 /** Clears the in-memory OIDC RS256 JWKS cache (useful in tests). */
 export function clearPass23LoginJwksCache(): void {
   oidcJwksCache.clear();
+  oidcJwksInflight.clear();
 }
 
 /**
@@ -354,6 +403,14 @@ export async function verifyPass23LoginIdToken(
   }
 
   const payload = verified.payload as Record<string, unknown>;
+  // OIDC Core §3.1.3.7: validate azp when multiple audiences are present (or whenever azp is present)
+  if (Array.isArray(payload.aud) && payload.aud.length > 1) {
+    if (typeof payload.azp !== 'string' || payload.azp !== clientId) {
+      throw new Error('23Pass Login id_token azp claim must match clientId when multiple audiences are present');
+    }
+  } else if (payload.azp !== undefined && payload.azp !== clientId) {
+    throw new Error('23Pass Login id_token azp claim does not match clientId');
+  }
   const sub = typeof payload.sub === 'string' ? payload.sub.trim() : '';
   if (!sub) {
     throw new Error('23Pass Login id_token is missing a valid sub claim');

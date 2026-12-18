@@ -1247,7 +1247,7 @@ describe('@23pass/node Route Guard Middleware & Action Widget Verifier', () => {
       const body = (await forgedRes.response.json()) as { error?: string };
       expect(body.error).toBe('Missing pass_token');
     }
-    expect(seenSdkHeader).toBe('@23pass/node/2.3.0');
+    expect(seenSdkHeader).toBe('@23pass/node/2.4.0');
 
     // 2. Valid signed probe succeeds with cryptographic proof even in monitor mode
     const validChallenge = await createProbeChallenge(secretKey);
@@ -1262,7 +1262,7 @@ describe('@23pass/node Route Guard Middleware & Action Widget Verifier', () => {
       const body = (await probeRes.response.json()) as Record<string, unknown>;
       expect(body.ok).toBe(true);
       expect(body.sdk).toBe('@23pass/node');
-      expect(body.sdk_version).toBe('2.3.0');
+      expect(body.sdk_version).toBe('2.4.0');
       expect(body.site_key).toBe(siteKey);
       expect(body.mode).toBe('monitor');
       expect(body.policy_etag).toBe('"probe-etag-1"');
@@ -2616,5 +2616,321 @@ describe('@23pass/node Route Guard Middleware & Action Widget Verifier', () => {
       expect(expSec - beforeCustomSec).toBeGreaterThanOrEqual(295);
       expect(expSec - beforeCustomSec).toBeLessThanOrEqual(305);
     }
+  });
+
+  it('hardens route-matcher globs, ReDoS resistance, case-insensitivity, matrix params, bypass_paths traversal, and IPv6 CIDR allowlists (CRIT-11, HIGH-24)', async () => {
+    const {
+      canonicalizePathname,
+      compileRouteMatcher,
+      isIpInAllowlist,
+      matchGlobPattern,
+      matchesBypassPath,
+    } = await import('./route-matcher.js');
+
+    // 1. `**` matches across multiple segments AND zero intermediate segments (`/**/`)
+    expect(matchGlobPattern('/admin/**/settings', '/admin/settings')).toBe(true);
+    expect(matchGlobPattern('/admin/**/settings', '/admin/org/team/settings')).toBe(true);
+    expect(matchGlobPattern('/admin/*/settings', '/admin/org/team/settings')).toBe(false);
+    expect(matchGlobPattern('/admin/*/settings', '/admin/org/settings')).toBe(true);
+
+    // 2. Linear-time ReDoS immunity on pathological pattern/input
+    const t0 = performance.now();
+    const redosResult = matchGlobPattern(
+      '/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/*/a',
+      `/${'x/'.repeat(60)}b`,
+    );
+    expect(redosResult).toBe(false);
+    expect(performance.now() - t0).toBeLessThan(100);
+
+    // 3. Protected routes match case-insensitively and strip `;` matrix params
+    expect(canonicalizePathname('/Admin;jsessionid=xyz/Users;v=1')).toBe('/Admin/Users');
+    const matcher = compileRouteMatcher([
+      { pattern: '/admin/**', methods: [], gate_policy: 'all_traffic' },
+      { pattern: '/api/*/secrets', methods: ['GET'], gate_policy: 'all_traffic' },
+    ]);
+    expect(matcher.match(canonicalizePathname('/ADMIN;foo=bar/Panel'), 'GET')).not.toBeNull();
+    expect(matcher.match(canonicalizePathname('/API/v1/SECRETS'), 'GET')).not.toBeNull();
+
+    // 4. bypass_paths refuses raw paths containing `..`, `\`, `;`, `%2e`, `%2f`, `%5c`
+    expect(matchesBypassPath('/api/public/health', ['/api/public/*'])).toBe(true);
+    expect(matchesBypassPath('/api/public/%2e%2e/public/health', ['/api/public/*'])).toBe(false);
+    expect(matchesBypassPath('/api/public/../public/health', ['/api/public/*'])).toBe(false);
+    expect(matchesBypassPath('/api/public/health;bypass=1', ['/api/public/*'])).toBe(false);
+    expect(matchesBypassPath('/api/public\\health', ['/api/public/*'])).toBe(false);
+
+    // 5. IPv6 canonicalization + IPv6 CIDR + IPv4-mapped IPv6
+    expect(isIpInAllowlist('2001:0db8:0000:0000:0000:0000:0000:0001', ['2001:db8::1'])).toBe(true);
+    expect(isIpInAllowlist('2001:db8:abcd::42', ['2001:db8::/32'])).toBe(true);
+    expect(isIpInAllowlist('2001:db9::1', ['2001:db8::/32'])).toBe(false);
+    expect(isIpInAllowlist('::ffff:203.0.113.10', ['203.0.113.0/24'])).toBe(true);
+  });
+
+  it('hardens Express host trust, localhost dev headers, IP header priority, callback replay/size/state, Worker stripping, Next clearCookies, and crypto edge cases (CRIT-10, HIGH-21, HIGH-23, MED-22)', async () => {
+    const {
+      createNextMiddleware,
+      resolveTrustedClientIp,
+      verifyEdgeJwt,
+    } = await import('./index.js');
+    const bundle = await generateTestMlDsa87Bundle();
+    const secretKey = 'sk_live_hardening_suite_secret_0123456789';
+    const authOrigin = 'https://auth.23pass.com';
+
+    // 1. Express middleware must NOT trust X-Forwarded-Host when trustForwardedHost is false
+    const expressMw = createExpressMiddleware({
+      siteKey: 'pk_live_exp_sec',
+      secretKey,
+      authOrigin,
+      localOnly: true,
+      trustForwardedHost: false,
+      fallbackPolicy: {
+        hostname: 'bank.example.com.au',
+        mode: 'enforce',
+        route_strategy: 'protect_listed',
+        protected_routes: [
+          { pattern: '/admin/*', methods: [], gate_policy: 'all_traffic', unauth_action: 'redirect' },
+        ],
+        jwks: bundle.jwks,
+      },
+    });
+    const capturedHeaders: Record<string, string | string[]> = {};
+    const expressRes = {
+      statusCode: 200,
+      setHeader(name: string, value: string | string[]) {
+        capturedHeaders[name.toLowerCase()] = value;
+      },
+      end() {},
+    };
+    await expressMw(
+      {
+        method: 'GET',
+        originalUrl: '/admin/settings',
+        protocol: 'https',
+        headers: {
+          host: 'bank.example.com.au',
+          'x-forwarded-host': 'evil.attacker.example',
+          'x-forwarded-proto': 'http',
+          accept: 'text/html',
+        },
+      },
+      expressRes,
+      () => {},
+    );
+    expect(expressRes.statusCode).toBe(302);
+    expect(String(capturedHeaders['location'])).toContain('return_to=https%3A%2F%2Fbank.example.com.au');
+    expect(String(capturedHeaders['location'])).not.toContain('evil.attacker.example');
+
+    // 2. Localhost Host header alone must NOT enable X-23Pass-Dev-* headers when allowInsecureLocalCookie is false
+    const localProdGuard = new Pass23Guard({
+      siteKey: 'pk_live_dev_hdr_off',
+      secretKey,
+      authOrigin,
+      localOnly: true,
+      allowInsecureLocalCookie: false,
+      trustedGeoProvider: 'none',
+      fallbackPolicy: {
+        hostname: 'bank.example.com.au',
+        mode: 'enforce',
+        route_strategy: 'protect_listed',
+        protected_routes: [{ pattern: '/banking/*', methods: [], gate_policy: 'foreign_only' }],
+      },
+    });
+    const devHdrRes = await localProdGuard.evaluateRequest(
+      new Request('http://localhost:3000/banking/accounts', {
+        headers: { 'X-23Pass-Dev-Country': 'AU', Accept: 'application/json' },
+      }),
+    );
+    expect(devHdrRes.action).toBe('respond');
+
+    // 3. resolveTrustedClientIp ignores CF-Connecting-IP when non-cloudflare & !hasNativeCf
+    const nonCfHeaders = new Headers({
+      'CF-Connecting-IP': '1.128.0.1',
+      'X-Forwarded-For': '1.128.0.1, 8.8.8.8',
+    });
+    const resolvedIp = resolveTrustedClientIp(nonCfHeaders, undefined, 'auto', false);
+    expect(resolvedIp?.normalizedIp).toBe('8.8.8.8');
+
+    // 4. token_use === 'callback' cannot be used directly on Authorization: Bearer / X-23Pass-Token
+    const cbOnlyJwt = await signTestEdgeJwt(
+      {
+        userId: 'usr-cb-only',
+        tenantHostname: 'bank.example.com.au',
+        kycLane: 'default_id_sms',
+        kycStrength: 'standard',
+        country: 'AU',
+        issuer: authOrigin,
+        tokenUse: 'callback',
+      },
+      bundle,
+    );
+    const guard = new Pass23Guard({
+      siteKey: 'pk_live_cb_hard',
+      secretKey,
+      authOrigin,
+      localOnly: true,
+      trustedGeoProvider: 'cloudflare',
+      fallbackPolicy: {
+        hostname: 'bank.example.com.au',
+        mode: 'enforce',
+        route_strategy: 'protect_listed',
+        protected_routes: [{ pattern: '/admin/*', methods: [], gate_policy: 'all_traffic' }],
+        jwks: bundle.jwks,
+      },
+    });
+    const cbAsBearer = await guard.evaluateRequest(
+      new Request('https://bank.example.com.au/admin/panel', {
+        headers: { Authorization: `Bearer ${cbOnlyJwt.token}`, 'CF-IPCountry': 'AU' },
+      }),
+    );
+    expect(cbAsBearer.action).toBe('respond');
+    if (cbAsBearer.action === 'respond') {
+      expect(cbAsBearer.response.status).toBe(401);
+    }
+
+    // 5. Callback rejects >64 KB body with 413 and tampered callback state cookie with 403
+    const hugeCb = await guard.evaluateRequest(
+      new Request('https://bank.example.com.au/__23pass/callback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pass_token: 'a'.repeat(70 * 1024) }),
+      }),
+    );
+    expect(hugeCb.action).toBe('respond');
+    if (hugeCb.action === 'respond') {
+      expect(hugeCb.response.status).toBe(413);
+    }
+
+    const tamperedStateCb = await guard.evaluateRequest(
+      new Request('https://bank.example.com.au/__23pass/callback', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: '__Host-23pass_cb_state=v1.fake.9999999999.badsig',
+        },
+        body: JSON.stringify({ pass_token: cbOnlyJwt.token }),
+      }),
+    );
+    expect(tamperedStateCb.action).toBe('respond');
+    if (tamperedStateCb.action === 'respond') {
+      expect(tamperedStateCb.response.status).toBe(403);
+    }
+
+    // 6. Cloudflare Worker handler strips ALL incoming X-23Pass-* headers even when forwardContextHeaders is false
+    let seenHeadersNoFwd: Headers | null = null;
+    const cfWorkerNoFwd = createCloudflareWorkerHandler({
+      config: () => ({
+        siteKey: 'pk_live_cf_strip',
+        secretKey,
+        authOrigin,
+        localOnly: true,
+        fallbackPolicy: {
+          hostname: 'bank.example.com.au',
+          mode: 'enforce',
+          route_strategy: 'protect_listed',
+          protected_routes: [{ pattern: '/admin/*', methods: [], gate_policy: 'all_traffic' }],
+        },
+      }),
+      forwardContextHeaders: false,
+      fetchImpl: async (input) => {
+        seenHeadersNoFwd = (input instanceof Request ? input : new Request(String(input))).headers;
+        return new Response('ok', { status: 200 });
+      },
+    });
+    await cfWorkerNoFwd.fetch(
+      makeCfRequest(
+        'https://bank.example.com.au/public',
+        { headers: { 'X-23Pass-Verified': '1', 'X-23Pass-Break-Glass': 'FAKE' } },
+        { country: 'AU', asn: 1221 },
+      ),
+      {},
+      { waitUntil: () => undefined },
+    );
+    expect(seenHeadersNoFwd!.get('X-23Pass-Verified')).toBeNull();
+    expect(seenHeadersNoFwd!.get('X-23Pass-Break-Glass')).toBeNull();
+
+    // 7. Next.js middleware propagates clearCookies with x-middleware-next: 1
+    const nowSec = Math.floor(Date.now() / 1000);
+    const revCookie = await sealEdgeSessionToken(
+      {
+        iss: authOrigin,
+        sub: 'usr_rev_next',
+        aud: 'bank.example.com.au',
+        iat: nowSec - 60,
+        exp: nowSec + 3600,
+        jti: 'jti_rev_next',
+        kyc_verified: true,
+        kyc_lane: 'default_id_sms',
+        kyc_strength: 'standard',
+        country: 'AU',
+        session_country: 'AU',
+        token_use: 'session',
+      },
+      secretKey,
+    );
+    const nextMw = createNextMiddleware({
+      siteKey: 'pk_live_next_clr',
+      secretKey,
+      authOrigin,
+      localOnly: false,
+      trustedGeoProvider: 'cloudflare',
+      fetchImpl: async () =>
+        Response.json({
+          version: 1,
+          site_key: 'pk_live_next_clr',
+          hostname: 'bank.example.com.au',
+          display_name: 'Bank',
+          status: 'active',
+          mode: 'enforce',
+          route_strategy: 'protect_listed',
+          protected_routes: [{ pattern: '/banking/*', methods: [], gate_policy: 'foreign_only' }],
+          gate_policy: 'foreign_only',
+          min_identity_strength: 'standard',
+          session_ttl_days: 30,
+          block_au_vpns: true,
+          allow_verified_bots: false,
+          fail_open: false,
+          allowed_bot_categories: [],
+          bypass_paths: [],
+          ip_allowlist: [],
+          auth_origin: authOrigin,
+          jwks: { keys: [] },
+          au_vpn_asns: [],
+          revoked_users: { usr_rev_next: nowSec },
+          updated_at: new Date().toISOString(),
+        }),
+    });
+    const nextRes = await nextMw(
+      new Request('https://bank.example.com.au/banking/home', {
+        headers: { 'CF-IPCountry': 'AU', Cookie: `__Host-23pass_session=${revCookie}` },
+      }),
+    );
+    expect(nextRes).toBeDefined();
+    expect(nextRes!.headers.get('x-middleware-next')).toBe('1');
+    expect(nextRes!.headers.get('Set-Cookie')).toContain('Max-Age=0');
+
+    // 8. Crypto: null protectedHeader returns malformed (no crash) and short secrets rejected
+    const nullHdrToken = `${toBase64Url(new TextEncoder().encode('null'))}.${toBase64Url(new TextEncoder().encode('{}'))}.AAAA`;
+    const nullCheck = await verifyEdgeJwt(nullHdrToken, bundle.jwks, {
+      expectedIssuer: authOrigin,
+      expectedAudience: 'bank.example.com.au',
+    });
+    expect(nullCheck.valid).toBe(false);
+    if (!nullCheck.valid) expect(nullCheck.code).toBe('malformed');
+
+    await expect(
+      sealEdgeSessionToken(
+        {
+          iss: authOrigin,
+          sub: 'u1',
+          aud: 'bank.example.com.au',
+          iat: nowSec,
+          exp: nowSec + 60,
+          jti: 'j1',
+          kyc_verified: true,
+          kyc_lane: 'default_id_sms',
+          country: 'AU',
+        },
+        'short',
+      ),
+    ).rejects.toThrow(/at least 16 characters/i);
   });
 });

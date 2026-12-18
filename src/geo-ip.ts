@@ -306,26 +306,41 @@ export function resolveTrustedClientIp(
     return parsedPeer;
   }
 
-  // Generic Fetch runtime without socket peer IP
-  const cfConn = normalizeIpToGeoPrefix(headers.get('CF-Connecting-IP'));
-  if (cfConn) return cfConn;
-  const realIp = normalizeIpToGeoPrefix(headers.get('X-Real-IP'));
-  if (realIp) return realIp;
-  return pickRightmostPublicFromChain(headers.get('X-Forwarded-For'));
+  // Generic Fetch runtime without socket peer IP:
+  // Never trust spoofable CF-Connecting-IP when trustedGeoProvider !== 'cloudflare' and !hasNativeCf.
+  // Prefer rightmost public IP from X-Forwarded-For over X-Real-IP.
+  const xff = pickRightmostPublicFromChain(headers.get('X-Forwarded-For'));
+  if (xff) return xff;
+  return normalizeIpToGeoPrefix(headers.get('X-Real-IP'));
 }
 
+export function isCloudflareWorkersRuntime(): boolean {
+  return (
+    typeof navigator !== 'undefined' &&
+    typeof navigator.userAgent === 'string' &&
+    navigator.userAgent === 'Cloudflare-Workers'
+  );
+}
+
+const DEFAULT_GEO_NEGATIVE_TTL_MS = 60_000; // 60s negative cache on edge geo failures
+const MAX_GEO_NEGATIVE_ENTRIES = 1024;
+
 /**
- * Bounded LRU cache with TTL and in-flight deduplication for `/24` & `/48` edge geo lookups.
+ * Bounded LRU cache with TTL, negative caching, and runtime-safe in-flight deduplication
+ * for `/24` & `/48` edge geo lookups.
  */
 export class EdgeGeoLruCache {
   private readonly maxEntries: number;
   private readonly ttlMs: number;
+  private readonly negativeTtlMs: number;
   private readonly entries = new Map<string, EdgeGeoCacheEntry>();
+  private readonly negativeEntries = new Map<string, number>();
   private readonly inflight = new Map<string, Promise<EdgeGeoCacheEntry | null>>();
 
-  constructor(options?: { maxEntries?: number; ttlMs?: number }) {
+  constructor(options?: { maxEntries?: number; ttlMs?: number; negativeTtlMs?: number }) {
     this.maxEntries = Math.max(16, options?.maxEntries ?? DEFAULT_GEO_CACHE_MAX_ENTRIES);
     this.ttlMs = Math.max(1000, options?.ttlMs ?? DEFAULT_GEO_CACHE_TTL_MS);
+    this.negativeTtlMs = Math.max(0, options?.negativeTtlMs ?? DEFAULT_GEO_NEGATIVE_TTL_MS);
   }
 
   get(prefix: string, nowMs = Date.now()): EdgeGeoCacheEntry | null {
@@ -352,6 +367,7 @@ export class EdgeGeoLruCache {
       isAuVpn: value.isAuVpn,
       expiresAtMs: nowMs + this.ttlMs,
     };
+    this.negativeEntries.delete(prefix);
     this.entries.delete(prefix);
     if (this.entries.size >= this.maxEntries) {
       const oldestKey = this.entries.keys().next().value;
@@ -363,6 +379,26 @@ export class EdgeGeoLruCache {
     return entry;
   }
 
+  private isNegativelyCached(prefix: string, nowMs = Date.now()): boolean {
+    const exp = this.negativeEntries.get(prefix);
+    if (exp === undefined) return false;
+    if (exp <= nowMs) {
+      this.negativeEntries.delete(prefix);
+      return false;
+    }
+    return true;
+  }
+
+  private recordNegative(prefix: string, nowMs = Date.now()): void {
+    if (this.negativeTtlMs <= 0) return;
+    this.negativeEntries.delete(prefix);
+    if (this.negativeEntries.size >= MAX_GEO_NEGATIVE_ENTRIES) {
+      const oldest = this.negativeEntries.keys().next().value;
+      if (oldest !== undefined) this.negativeEntries.delete(oldest);
+    }
+    this.negativeEntries.set(prefix, nowMs + this.negativeTtlMs);
+  }
+
   async getOrLoad(
     prefix: string,
     loader: () => Promise<{ country: string; asn: number | null; isAuVpn: boolean } | null>,
@@ -370,13 +406,30 @@ export class EdgeGeoLruCache {
     const hit = this.get(prefix);
     if (hit) return hit;
 
+    if (this.isNegativelyCached(prefix)) {
+      return null;
+    }
+
+    // In Cloudflare Workers, never share pending I/O Promises across requests
+    if (isCloudflareWorkersRuntime()) {
+      const result = await loader();
+      if (!result) {
+        this.recordNegative(prefix);
+        return null;
+      }
+      return this.set(prefix, result);
+    }
+
     const existing = this.inflight.get(prefix);
     if (existing) return existing;
 
     const promise = (async () => {
       try {
         const result = await loader();
-        if (!result) return null;
+        if (!result) {
+          this.recordNegative(prefix);
+          return null;
+        }
         return this.set(prefix, result);
       } finally {
         this.inflight.delete(prefix);
@@ -389,6 +442,7 @@ export class EdgeGeoLruCache {
 
   clear(): void {
     this.entries.clear();
+    this.negativeEntries.clear();
     this.inflight.clear();
   }
 }
