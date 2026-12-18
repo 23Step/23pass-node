@@ -148,13 +148,15 @@ import {
   verify23PassWebhookSignature,
 } from '@23pass/node';
 
-// 1. Create a Verification Session from your backend
+// 1. Create a Verification Session from your backend (defaults to https://app.23pass.com.au)
 const session = await createIdentitySession({
   secretKey: process.env.PASS23_SECRET_KEY!,
   type: 'document_selfie', // 'document_selfie' | 'age_check' | 'bank_and_id' | 'australian_human'
-  return_url: 'https://your-app.com.au/onboarding/complete',
-  webhook_url: 'https://your-app.com.au/api/webhooks/23pass-identity',
-  client_reference_id: 'user_123',
+  minAge: 18,
+  returnUrl: 'https://your-app.com.au/onboarding/complete',
+  webhookUrl: 'https://your-app.com.au/api/webhooks/23pass-identity',
+  clientReferenceId: 'user_123',
+  options: { dvs_check: { mode: 'if_available' } }, // APP 9 now; auto-upgrades when Enterprise DVS launches
 });
 // Redirect user to session.url, or pass { sessionId: session.id, clientSecret: session.client_secret } to @23pass/js
 
@@ -164,12 +166,15 @@ const verified = await verify23PassWebhookSignature({
   signatureHeader: req.headers['x-23pass-signature'] as string,
   webhookSecret: process.env.PASS23_IDENTITY_WEBHOOK_SECRET!,
 });
-if (verified.valid && verified.event?.type === 'identity.verification_session.verified') {
-  const full = await getIdentitySession({
-    secretKey: process.env.PASS23_SECRET_KEY!,
-    sessionId: verified.event.data.object.id,
-  });
-  console.log(full.last_verification_report?.verified_user_id);
+if (verified.valid) {
+  const event = JSON.parse(rawBody) as { type: string; data: { object: { id: string } } };
+  if (event.type === 'identity.session.verified') {
+    const full = await getIdentitySession({
+      secretKey: process.env.PASS23_SECRET_KEY!,
+      sessionId: event.data.object.id,
+    });
+    console.log(full.last_verification_report?.verified_user_id);
+  }
 }
 ```
 
