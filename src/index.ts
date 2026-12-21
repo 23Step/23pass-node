@@ -93,6 +93,7 @@ export {
   signProbeResponseProof,
   unsealEdgeSessionToken,
   verifyEdgeJwt,
+  verifyPass23WebhookSignature,
   verifyProbeChallenge,
   type CachedPqcPublicKey,
   type JWK,
@@ -101,6 +102,8 @@ export {
   type VerifyEdgeJwtErrorCode,
   type VerifyEdgeJwtOptions,
   type VerifyEdgeJwtResult,
+  type VerifyPass23WebhookSignatureOptions,
+  type VerifyPass23WebhookSignatureResult,
 } from './crypto.js';
 export {
   KYC_STRENGTH_RANK,
@@ -180,7 +183,6 @@ export {
   verify23PassWebhookSignature,
   type CreateIdentitySessionOptions,
   type IdentityApiCallOptions,
-  type Pass23IdentityDvsMode,
   type Pass23IdentitySession,
   type Pass23IdentitySessionStatus,
   type Pass23IdentitySessionType,
@@ -296,6 +298,13 @@ export interface Pass23MiddlewareConfig {
   trustedGeoProvider?: TrustedGeoProvider;
   /** Enable/disable cached Cloudflare-edge `POST /api/v1/geo` lookups (default `true` when policy includes `geo_token`). */
   geoLookup?: boolean;
+  /**
+   * When `true` (and `failOpen` is `false`), pinned CDN deployments (`cloudflare`, `vercel`,
+   * `cloudfront`, `gcp`) fail closed to `geo_unverified` if `block_au_vpns` is enabled, no ASN
+   * header is present, and `POST /api/v1/geo` is unreachable. Defaults to `false` so a transient
+   * edge geo lookup error never prompts residential Australian visitors on external CDNs.
+   */
+  failClosedOnGeoLookupError?: boolean;
   /** Timeout in ms for `POST /api/v1/geo` edge lookups (default `800`). */
   geoLookupTimeoutMs?: number;
   /** Local LRU cache TTL in ms for `/24` & `/48` edge geo results (default 15 minutes). */
@@ -463,22 +472,35 @@ function isSafeHostHeader(host: string): boolean {
   return host.length > 0 && host.length <= 255 && !/[\s/\\?#@]/.test(host);
 }
 
+function pickRightmostForwardedValue(raw: string | null): string {
+  if (!raw) return '';
+  const parts = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1]! : '';
+}
+
 function resolveEffectiveRequestUrl(
   request: Request,
   policyHostname: string | null,
   trustForwardedHost: boolean,
 ): URL {
   const url = new URL(request.url);
-  const rawForwardedHost = request.headers.get('X-Forwarded-Host')?.split(',')[0]?.trim() ?? '';
-  const rawForwardedProto = (
-    request.headers.get('X-Forwarded-Proto')?.split(',')[0]?.trim() ?? ''
+  const rawForwardedHost = pickRightmostForwardedValue(request.headers.get('X-Forwarded-Host'));
+  const rawForwardedProto = pickRightmostForwardedValue(
+    request.headers.get('X-Forwarded-Proto'),
   ).toLowerCase();
+  const isPolicyNonLocal = Boolean(policyHostname && !isLocalHostname(policyHostname));
 
   let trustedHostApplied = false;
   if (rawForwardedHost && isSafeHostHeader(rawForwardedHost)) {
     if (trustForwardedHost) {
-      url.host = rawForwardedHost;
-      trustedHostApplied = true;
+      // Never allow forwarded headers to downgrade a non-local production tenant to localhost
+      if (!isPolicyNonLocal || !isLocalHostname(rawForwardedHost)) {
+        url.host = rawForwardedHost;
+        trustedHostApplied = true;
+      }
     } else if (policyHostname) {
       const normFwd = normalizeHostname(rawForwardedHost);
       const normPolicy = normalizeHostname(policyHostname);
@@ -537,6 +559,7 @@ function extractClientGeo(
   verifiedBotCategory: string | null;
   hasNativeCf: boolean;
   usedDevHeader: boolean;
+  edgeHeaderAuVpn: boolean;
 } {
   const headers = request.headers;
   const cf = request.cf;
@@ -639,6 +662,11 @@ function extractClientGeo(
 
   const clientIpInfo = resolveTrustedClientIp(headers, peerIp, trustedGeoProvider, hasNativeCf);
   const clientIp = clientIpInfo?.normalizedIp ?? null;
+  const usedAnyDevHeader = usedDevHeader || devAsn !== null;
+  const edgeHeaderAuVpn =
+    !usedAnyDevHeader &&
+    (trustedGeoProvider === 'cloudflare' || trustedGeoProvider === 'auto') &&
+    (headers.get(PASS23_HEADERS.CF_AU_VPN) ?? '').trim() === '1';
 
   return {
     country,
@@ -649,7 +677,8 @@ function extractClientGeo(
     clientIpInfo,
     verifiedBotCategory,
     hasNativeCf,
-    usedDevHeader: usedDevHeader || devAsn !== null,
+    usedDevHeader: usedAnyDevHeader,
+    edgeHeaderAuVpn,
   };
 }
 
@@ -1367,12 +1396,14 @@ export class Pass23Guard {
     resolvedGeoConflict: boolean;
     effectiveAsn: number | null;
     isAuVpn: boolean;
+    geoLookupFailedClosed: boolean;
   }> {
     const snap = policy.snapshot;
     let resolvedCountry = geo.country;
     let resolvedGeoConflict = geo.geoConflict;
     const resolvedAsns = [...geo.asns];
-    let edgeIsAuVpn = false;
+    let edgeIsAuVpn = geo.edgeHeaderAuVpn;
+    let geoLookupFailedClosed = false;
 
     const isPinnedCdn =
       trustedGeoProvider === 'cloudflare' ||
@@ -1384,6 +1415,21 @@ export class Pass23Guard {
     const publicPrefix =
       geo.clientIpInfo && !geo.clientIpInfo.isPrivate ? geo.clientIpInfo.prefix : null;
 
+    // In `auto` mode without native Workers `request.cf`, never grant domestic `'AU'` trust when
+    // edge geo lookup is enabled but client IP is private/unparseable (blocks spoofed `CF-IPCountry: AU`
+    // while preserving non-AU foreign country signals like `RU` for geo-jump revocation).
+    if (
+      geoLookupEnabled &&
+      !geo.usedDevHeader &&
+      !geo.hasNativeCf &&
+      trustedGeoProvider === 'auto' &&
+      publicPrefix === null &&
+      resolvedCountry === 'AU'
+    ) {
+      resolvedCountry = 'XX';
+      geoLookupFailedClosed = true;
+    }
+
     const needsEdgeLookup =
       geoLookupEnabled &&
       !geo.usedDevHeader &&
@@ -1392,10 +1438,7 @@ export class Pass23Guard {
       publicPrefix !== null &&
       (trustedGeoProvider === 'edge' ||
         trustedGeoProvider === 'auto' ||
-        (isPinnedCdn &&
-          resolvedCountry === 'AU' &&
-          snap.block_au_vpns &&
-          resolvedAsns.length === 0));
+        (isPinnedCdn && resolvedCountry === 'AU' && snap.block_au_vpns && !edgeIsAuVpn));
 
     if (needsEdgeLookup && publicPrefix) {
       const edgeHit = await this.lookupEdgeGeo(publicPrefix, policy, waitUntil);
@@ -1408,10 +1451,18 @@ export class Pass23Guard {
         if (edgeHit.asn !== null && !resolvedAsns.includes(edgeHit.asn)) {
           resolvedAsns.push(edgeHit.asn);
         }
-        edgeIsAuVpn = edgeHit.isAuVpn;
-      } else if (trustedGeoProvider === 'edge' || (trustedGeoProvider === 'auto' && !effectiveFailOpen)) {
+        edgeIsAuVpn = edgeIsAuVpn || edgeHit.isAuVpn;
+      } else if (
+        trustedGeoProvider === 'edge' ||
+        (trustedGeoProvider === 'auto' && !effectiveFailOpen) ||
+        (isPinnedCdn &&
+          this.config.failClosedOnGeoLookupError === true &&
+          !effectiveFailOpen)
+      ) {
         // Fail closed when edge geo lookup is unavailable so spoofed client headers cannot grant fast-path
+        // (and on pinned CDNs when failClosedOnGeoLookupError is explicitly opted in).
         resolvedCountry = 'XX';
+        geoLookupFailedClosed = true;
       }
     }
 
@@ -1423,7 +1474,13 @@ export class Pass23Guard {
       snap.block_au_vpns &&
       (edgeIsAuVpn || matchedVpnAsn !== null);
 
-    return { resolvedCountry, resolvedGeoConflict, effectiveAsn, isAuVpn };
+    return {
+      resolvedCountry,
+      resolvedGeoConflict,
+      effectiveAsn,
+      isAuVpn,
+      geoLookupFailedClosed,
+    };
   }
 
   private async handleCallback(
@@ -1481,7 +1538,7 @@ export class Pass23Guard {
     const expectedIssuer = normalizeOrigin(policy.snapshot.auth_origin || this.authOrigin);
     const insecureLocal =
       this.config.allowInsecureLocalCookie === true ||
-      (url.protocol === 'http:' && isLocalHostname(url.host));
+      (url.protocol === 'http:' && isLocalHostname(url.host) && isLocalHostname(expectedHost));
 
     // If a callback state cookie is present on the browser request, verify its HMAC & expiry
     const reqCookies = parseCookies(request.headers.get('Cookie'));
@@ -1597,6 +1654,9 @@ export class Pass23Guard {
             : remote.kyc_lane === 'strong_id_sms_bank'
               ? 'strong'
               : (remote.kyc_strength ?? 'standard'),
+        ...(remote.records_match_status && !isRemoteBreakGlassUnverified
+          ? { records_match_status: remote.records_match_status }
+          : {}),
         ...(remote.hardware_key_verified === true && !isRemoteBreakGlassUnverified
           ? { hwk: true }
           : {}),
@@ -1701,6 +1761,9 @@ export class Pass23Guard {
           user_id: sessionClaims.sub,
           kyc_lane: sessionClaims.kyc_lane,
           kyc_strength: sessionClaims.kyc_strength ?? 'standard',
+          ...(sessionClaims.records_match_status
+            ? { records_match_status: sessionClaims.records_match_status }
+            : {}),
           hardware_key_verified: sessionClaims.hwk === true,
           country: sessionClaims.session_country ?? sessionClaims.country,
         },
@@ -1919,7 +1982,7 @@ export class Pass23Guard {
     //    spoofed `CF-IPCountry: AU` / `X-23Pass-CF-ASN` headers on bare servers & proxies.
     //  - Pinned CDN (`'cloudflare' | 'vercel' | 'cloudfront' | 'gcp'`): enriches missing ASN only
     //    when CDN reports `AU` and `block_au_vpns` is enabled (non-AU traffic pays 0 lookups).
-    const { resolvedCountry, resolvedGeoConflict, effectiveAsn, isAuVpn } =
+    const { resolvedCountry, resolvedGeoConflict, effectiveAsn, isAuVpn, geoLookupFailedClosed } =
       await this.resolveEffectiveGeo(
         geo,
         policy,
@@ -2085,7 +2148,7 @@ export class Pass23Guard {
 
     const allowDevSessionCookie =
       this.config.allowInsecureLocalCookie === true ||
-      (url.protocol === 'http:' && isLocalHostname(url.host));
+      (url.protocol === 'http:' && isLocalHostname(url.host) && isLocalHostname(snap.hostname));
     const cookies = parseCookies(request.headers.get('Cookie'));
     const rawCookie =
       cookies.get(SESSION_COOKIE_NAME) ??
@@ -2168,7 +2231,9 @@ export class Pass23Guard {
           ? 'all_traffic'
           : isAuVpn
             ? 'au_vpn'
-            : 'foreign_ip',
+            : geoLookupFailedClosed
+              ? 'geo_unverified'
+              : 'foreign_ip',
     );
     const verifyUrl = `${normalizeOrigin(snap.auth_origin || this.authOrigin)}/verify?${verifyParams.toString()}`;
 
@@ -2274,6 +2339,7 @@ function getOrCreateCachedGuard(
     config.trustForwardedHost ?? false,
     config.trustedGeoProvider ?? 'auto',
     config.geoLookup ?? true,
+    config.failClosedOnGeoLookupError ?? false,
     config.geoLookupTimeoutMs ?? null,
     config.geoCacheTtlMs ?? null,
     config.geoCacheMaxEntries ?? null,

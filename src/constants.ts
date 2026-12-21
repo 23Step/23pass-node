@@ -1,6 +1,6 @@
 export const PASS23_DEFAULT_AUTH_ORIGIN = 'https://auth.23pass.com';
 export const SDK_PACKAGE_NAME = '@23pass/node';
-export const SDK_PACKAGE_VERSION = '2.4.0';
+export const SDK_PACKAGE_VERSION = '2.5.0';
 
 export const SESSION_COOKIE_NAME = '__Host-23pass_session';
 export const DEV_SESSION_COOKIE_NAME = '23pass_session';
@@ -37,8 +37,12 @@ export const PASS23_HEADERS = {
   SDK_CLIENT: 'X-23Pass-SDK',
   PROBE: 'X-23Pass-Probe',
   REQUEST_ID: 'X-23Pass-Request-Id',
+  WEBHOOK_SIGNATURE: 'X-23Pass-Signature',
+  WEBHOOK_EVENT: 'X-23Pass-Event',
+  WEBHOOK_DELIVERY_ID: 'X-23Pass-Delivery-Id',
   CF_COUNTRY: 'X-23Pass-CF-Country',
   CF_ASN: 'X-23Pass-CF-ASN',
+  CF_AU_VPN: 'X-23Pass-CF-AU-VPN',
   DEV_COUNTRY: 'X-23Pass-Dev-Country',
   DEV_ASN: 'X-23Pass-Dev-Asn',
   DEV_BOT_CATEGORY: 'X-23Pass-Dev-Bot-Category',

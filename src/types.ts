@@ -3,6 +3,7 @@ export type RouteStrategy = 'protect_listed' | 'protect_all';
 export type HttpMethod = 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS';
 export type UnauthAction = 'auto' | 'redirect' | 'json_401' | 'block_403';
 export type KycStrength = 'lite' | 'standard' | 'strong';
+export type RecordsMatchStatus = 'none' | 'no_match' | 'close_match' | 'match';
 export type TenantMode = 'enforce' | 'monitor';
 export type TenantStatus = 'active' | 'disabled';
 
@@ -44,6 +45,8 @@ export interface Pass23EdgeJwtClaims {
   kyc_verified: boolean;
   kyc_lane: SdkVerificationLane;
   kyc_strength?: KycStrength;
+  /** Official records match status (`none` | `no_match` | `close_match` | `match`). */
+  records_match_status?: RecordsMatchStatus;
   /** True strictly when authenticated via a verified non-exportable physical security key (FIDO2 USB/NFC). */
   hwk?: boolean;
   /** Non-PII granted identity scopes sealed into the local session cookie. */
@@ -120,6 +123,7 @@ export interface SdkVerifyTokenResponse {
   kyc_verified?: boolean;
   kyc_lane?: SdkVerificationLane;
   kyc_strength?: KycStrength;
+  records_match_status?: RecordsMatchStatus;
   hardware_key_verified?: boolean;
   scopes?: string[];
   missing_scopes?: string[];

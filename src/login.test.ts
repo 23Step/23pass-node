@@ -263,4 +263,111 @@ describe('@23pass/node 23Pass Login OIDC + PKCE helpers', () => {
     const verified = await verifyPass23LoginIdToken(validAzp, { clientId, jwks });
     expect(verified.sub).toBe('p23_user_azp');
   });
+
+  it('supports requireHardwareKey (AAL3 / 4FA), email scope claims, and records_match_status', async () => {
+    const hwkReq = await createPass23LoginRequest({
+      clientId: 'p23oidc_4fa',
+      redirectUri: 'https://bank.example.com.au/callback',
+      scope: 'openid profile email pass23:assurance',
+      minStrength: 'strong',
+      requireHardwareKey: true,
+    });
+    const hwkUrl = new URL(hwkReq.authorizeUrl);
+    expect(hwkUrl.searchParams.get('scope')).toBe('openid profile email pass23:assurance');
+    expect(hwkUrl.searchParams.get('acr_values')).toBe('urn:23pass:strength:strong:hwk');
+
+    const aal3OnlyUrl = new URL(
+      buildPass23LoginUrl({
+        clientId: 'p23oidc_4fa',
+        redirectUri: 'https://bank.example.com.au/callback',
+        codeChallenge: 'chal_4fa',
+        state: 'st_4fa',
+        requireHardwareKey: true,
+      }),
+    );
+    expect(aal3OnlyUrl.searchParams.get('acr_values')).toBe('urn:23pass:aal:3');
+
+    const { privateKey, jwks, kid } = await makeTestOidcKeyPair('oidc-4fa');
+    const issuer = 'https://auth.23pass.com';
+    const clientId = 'p23oidc_4fa';
+
+    const noHwkToken = await new SignJWT({
+      kyc_verified: true,
+      kyc_strength: 'strong',
+      records_match_status: 'match',
+      hardware_key_verified: false,
+      kyc_lane: 'strong_id_sms_bank',
+      country: 'AU',
+      verified_factors: ['sms', 'bank', 'id'],
+    })
+      .setProtectedHeader({ alg: 'RS256', kid })
+      .setIssuer(issuer)
+      .setSubject('p23_no_hwk')
+      .setAudience(clientId)
+      .setIssuedAt()
+      .setExpirationTime('10m')
+      .sign(privateKey);
+
+    await expect(
+      verifyPass23LoginIdToken(noHwkToken, { clientId, requireHardwareKey: true, jwks }),
+    ).rejects.toThrow(/hardware_key_verified/i);
+
+    const hwkEmailToken = await new SignJWT({
+      acr: 'urn:23pass:strength:strong:hwk',
+      amr: ['hwk', 'user', 'sms', 'bank', 'id'],
+      kyc_verified: true,
+      kyc_strength: 'strong',
+      records_match_status: 'match',
+      hardware_key_verified: true,
+      kyc_lane: 'strong_id_sms_bank',
+      country: 'AU',
+      verified_factors: ['sms', 'bank', 'id', 'hardware_key'],
+      email: 'alice@bank.example.com.au',
+      email_verified: true,
+    })
+      .setProtectedHeader({ alg: 'RS256', kid })
+      .setIssuer(issuer)
+      .setSubject('p23_4fa_user')
+      .setAudience(clientId)
+      .setIssuedAt()
+      .setExpirationTime('10m')
+      .sign(privateKey);
+
+    const claims = await verifyPass23LoginIdToken(hwkEmailToken, {
+      clientId,
+      minStrength: 'strong',
+      requireHardwareKey: true,
+      jwks,
+    });
+    expect(claims.hardware_key_verified).toBe(true);
+    expect(claims.records_match_status).toBe('match');
+    expect(claims.email).toBe('alice@bank.example.com.au');
+    expect(claims.email_verified).toBe(true);
+
+    const userinfo = await fetchPass23LoginUserInfo({
+      accessToken: 'p23at_4fa',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            sub: 'p23_4fa_user',
+            kyc_verified: true,
+            kyc_strength: 'strong',
+            records_match_status: 'match',
+            hardware_key_verified: true,
+            kyc_lane: 'strong_id_sms_bank',
+            country: 'AU',
+            verified_factors: ['sms', 'bank', 'id', 'hardware_key'],
+            email: 'alice@bank.example.com.au',
+            email_verified: true,
+            acr: 'urn:23pass:strength:strong:hwk',
+            amr: ['hwk', 'user'],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    });
+    expect(userinfo.hardware_key_verified).toBe(true);
+    expect(userinfo.records_match_status).toBe('match');
+    expect(userinfo.email).toBe('alice@bank.example.com.au');
+    expect(userinfo.email_verified).toBe(true);
+  });
 });

@@ -58,7 +58,7 @@ describe('@23pass/node — 23Pass Identity API & Webhook helpers', () => {
       type: 'age_check',
       minAge: 21,
       returnUrl: 'https://app.example.com.au/done',
-      options: { dvs_check: { mode: 'if_available' } },
+      options: { allow_returning_passkey: true },
       apiOrigin: 'https://app.23pass.com.au',
       fetchImpl: mockFetch,
     });
@@ -69,7 +69,7 @@ describe('@23pass/node — 23Pass Identity API & Webhook helpers', () => {
       type: 'age_check',
       min_age: 21,
       return_url: 'https://app.example.com.au/done',
-      options: { dvs_check: { mode: 'if_available' } },
+      options: { allow_returning_passkey: true },
     });
 
     await getIdentitySession({

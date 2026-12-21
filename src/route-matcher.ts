@@ -80,10 +80,11 @@ export function canonicalizePathname(rawPathname: string): string {
       if (next === decoded) break;
       decoded = next;
     } catch {
-      decoded = decoded.replace(/%([0-9a-fA-F]{2})/g, (_m, hex: string) =>
+      const next = decoded.replace(/%([0-9a-fA-F]{2})/g, (_m, hex: string) =>
         String.fromCharCode(parseInt(hex, 16)),
       );
-      break;
+      if (next === decoded) break;
+      decoded = next;
     }
   }
 
@@ -104,7 +105,7 @@ export function canonicalizePathname(rawPathname: string): string {
   return '/' + stack.join('/');
 }
 
-const RAW_TRAVERSAL_OR_ENCODED_SEP_RE = /\.\.|\\|%2e|%2f|%5c|;/i;
+const RAW_TRAVERSAL_OR_ENCODED_SEP_RE = /\.\.|\\|%25|%2e|%2f|%5c|%00|\0|;/i;
 
 /**
  * Returns true if the raw (pre-canonicalized) URL path contains path traversal segments,

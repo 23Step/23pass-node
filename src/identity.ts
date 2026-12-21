@@ -6,8 +6,6 @@ export type Pass23IdentitySessionType =
   | 'bank_and_id'
   | 'australian_human';
 
-export type Pass23IdentityDvsMode = 'off' | 'if_available' | 'required';
-
 export type Pass23IdentitySessionStatus =
   | 'requires_input'
   | 'processing'
@@ -48,15 +46,11 @@ export interface CreateIdentitySessionOptions {
   clientReferenceId?: string;
   /** Optional flat key-value metadata (max 10 keys). */
   metadata?: Record<string, string>;
-  /** Verification & planned optional Australian Government DVS check options. */
+  /** Verification session options. */
   options?: {
     allow_returning_passkey?: boolean;
     allowed_document_types?: Array<'au_driver_licence' | 'au_passport' | 'au_photo_card'>;
     require_live_selfie?: boolean;
-    dvs_check?: {
-      mode?: Pass23IdentityDvsMode;
-      consent_notice?: string;
-    };
   };
   /** Expiry window in minutes (default 60; Free max 1440, Paid max 10080). */
   expiresInMinutes?: number;
@@ -93,13 +87,6 @@ export interface Pass23IdentityVerificationReport {
     bank_institution: string | null;
     bank_name_matched: boolean;
   };
-  dvs_check: {
-    requested: boolean;
-    mode: Pass23IdentityDvsMode;
-    status: 'not_requested' | 'planned_not_enabled' | 'verified' | 'failed';
-    provider: 'au_dvs_gsp' | null;
-    note: string;
-  };
   identity_match: Record<string, unknown> | null;
   disclosed_claims?: Record<string, unknown> | null;
   country: string;
@@ -128,11 +115,6 @@ export interface Pass23IdentitySession {
     allow_returning_passkey: boolean;
     allowed_document_types: string[];
     require_live_selfie: boolean;
-    dvs_check: {
-      mode: Pass23IdentityDvsMode;
-      status: string;
-      consent_notice?: string;
-    };
   };
   last_error: { code: string; reason: string } | null;
   last_verification_report: Pass23IdentityVerificationReport | null;
@@ -162,14 +144,23 @@ async function identityApiRequest<T>(
     throw new Error('23Pass Identity requires a non-empty secretKey');
   }
   const fetchFn = options.fetchImpl ?? fetch;
-  const res = await fetchFn(`${resolveApiBase(options.apiOrigin)}${path}`, {
-    ...init,
-    headers: {
-      Authorization: `Bearer ${secretKey}`,
-      'Content-Type': 'application/json',
-      ...(init.headers ?? {}),
-    },
-  });
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 10_000) : null;
+  let res: Response;
+  try {
+    res = await fetchFn(`${resolveApiBase(options.apiOrigin)}${path}`, {
+      ...init,
+      redirect: 'manual',
+      ...(controller ? { signal: controller.signal } : {}),
+      headers: {
+        Authorization: `Bearer ${secretKey}`,
+        'Content-Type': 'application/json',
+        ...(init.headers ?? {}),
+      },
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   const payload = (await res.json().catch(() => null)) as
     | (T & { error?: string; code?: string })
     | null;
@@ -315,9 +306,11 @@ export async function verify23PassWebhookSignature(input: {
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
     if (k === 't') {
-      const parsed = Number(v);
-      if (Number.isFinite(parsed) && parsed > 0) timestamp = parsed;
-    } else if (k === 'v1' && v) {
+      if (/^\d{1,12}$/.test(v)) {
+        const parsed = Number.parseInt(v, 10);
+        if (Number.isSafeInteger(parsed) && parsed > 0) timestamp = parsed;
+      }
+    } else if (k === 'v1' && /^[0-9a-f]{64}$/i.test(v)) {
       signatures.push(v.toLowerCase());
     }
   }

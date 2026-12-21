@@ -3,7 +3,7 @@ import { PASS23_DEFAULT_AUTH_ORIGIN } from './constants.js';
 import { toBase64Url } from './crypto.js';
 import { isCloudflareWorkersRuntime } from './geo-ip.js';
 import { normalizeKycStrength, satisfiesIdentityStrength } from './route-matcher.js';
-import type { KycStrength } from './types.js';
+import type { KycStrength, RecordsMatchStatus } from './types.js';
 
 export interface Pass23PkcePair {
   /** High-entropy PKCE verifier — store in an httpOnly cookie/session and submit to `/oidc/token`. */
@@ -28,6 +28,8 @@ export interface BuildPass23LoginUrlOptions {
   scope?: string;
   /** Optional minimum assurance floor (`'lite' | 'standard' | 'strong'`), sent as `acr_values`. */
   minStrength?: KycStrength;
+  /** Optional physical FIDO2 USB/NFC security key (AAL3 / 4FA) requirement, encoded into `acr_values`. */
+  requireHardwareKey?: boolean;
   /** Optional OIDC `prompt` parameter (e.g. `'login'`). */
   prompt?: string;
   /** Optional override for the 23Pass issuer origin (defaults to `https://auth.23pass.com`). */
@@ -39,6 +41,7 @@ export interface CreatePass23LoginRequestOptions {
   redirectUri: string;
   scope?: string;
   minStrength?: KycStrength;
+  requireHardwareKey?: boolean;
   prompt?: string;
   state?: string;
   nonce?: string;
@@ -67,18 +70,29 @@ export interface Pass23LoginClaims {
   amr: string[];
   kyc_verified: boolean;
   kyc_strength: KycStrength;
+  records_match_status?: RecordsMatchStatus;
+  /** True strictly when authenticated with a verified non-exportable FIDO2 physical security key (AAL3). */
+  hardware_key_verified?: boolean;
   kyc_lane: string;
   country: string;
   verified_factors: string[];
+  /** Additive verified email address (present only when `email` scope was requested and consented). */
+  email?: string;
+  /** True when `email` was verified by 23Pass via OTP. */
+  email_verified?: boolean;
 }
 
 export interface Pass23LoginUserInfo {
   sub: string;
   kyc_verified: boolean;
   kyc_strength: KycStrength;
+  records_match_status?: RecordsMatchStatus;
+  hardware_key_verified?: boolean;
   kyc_lane: string;
   country: string;
   verified_factors: string[];
+  email?: string;
+  email_verified?: boolean;
   acr?: string;
   amr: string[];
 }
@@ -92,6 +106,8 @@ export interface VerifyPass23LoginIdTokenOptions {
   expectedNonce?: string;
   /** Optional minimum assurance tier (`'lite' | 'standard' | 'strong'`). */
   minStrength?: KycStrength;
+  /** When true, requires `hardware_key_verified === true` in the signed `id_token` (FIDO2 / AAL3 / 4FA). */
+  requireHardwareKey?: boolean;
   /** Optional pre-fetched RS256 OIDC JWKS (skips network fetch to `/.well-known/oidc-jwks.json`). */
   jwks?: JSONWebKeySet;
   /** Optional custom fetch implementation (for tests or proxies). */
@@ -117,6 +133,8 @@ export interface ExchangePass23LoginCodeOptions {
   expectedNonce?: string;
   /** Optional minimum assurance tier enforced against the verified `id_token`. */
   minStrength?: KycStrength;
+  /** When true, requires `hardware_key_verified === true` in the signed `id_token` (FIDO2 / AAL3 / 4FA). */
+  requireHardwareKey?: boolean;
   /** Optional issuer origin override (defaults to `https://auth.23pass.com`). */
   authOrigin?: string;
   /** Optional pre-fetched RS256 OIDC JWKS (skips network fetch). */
@@ -160,7 +178,22 @@ const oidcJwksCache = new Map<
 const oidcJwksInflight = new Map<string, Promise<ReturnType<typeof createLocalJWKSet>>>();
 
 function normalizeIssuer(raw?: string): string {
-  return (raw || PASS23_DEFAULT_AUTH_ORIGIN).trim().replace(/\/+$/, '');
+  const candidate = (raw || PASS23_DEFAULT_AUTH_ORIGIN).trim().replace(/\/+$/, '');
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error('23Pass Login authOrigin must be a valid URL');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('23Pass Login authOrigin must not contain embedded credentials');
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
+    throw new Error('23Pass Login authOrigin must use https:// (http:// is allowed only for localhost)');
+  }
+  return parsed.origin;
 }
 
 function randomBase64Url(byteLength: number): string {
@@ -320,7 +353,14 @@ export function buildPass23LoginUrl(options: BuildPass23LoginUrlOptions): string
     url.searchParams.set('nonce', options.nonce.trim());
   }
   if (options.minStrength) {
-    url.searchParams.set('acr_values', `urn:23pass:strength:${options.minStrength}`);
+    url.searchParams.set(
+      'acr_values',
+      options.requireHardwareKey
+        ? `urn:23pass:strength:${options.minStrength}:hwk`
+        : `urn:23pass:strength:${options.minStrength}`,
+    );
+  } else if (options.requireHardwareKey) {
+    url.searchParams.set('acr_values', 'urn:23pass:aal:3');
   }
   if (options.prompt?.trim()) {
     url.searchParams.set('prompt', options.prompt.trim());
@@ -347,6 +387,7 @@ export async function createPass23LoginRequest(
     nonce,
     scope: options.scope,
     minStrength: options.minStrength,
+    requireHardwareKey: options.requireHardwareKey,
     prompt: options.prompt,
     authOrigin: issuer,
   });
@@ -381,6 +422,7 @@ export async function verifyPass23LoginIdToken(
       algorithms: ['RS256'],
       issuer,
       audience: clientId,
+      requiredClaims: ['exp', 'iat', 'sub'],
       ...(options.currentDate ? { currentDate: options.currentDate } : {}),
     });
 
@@ -417,7 +459,13 @@ export async function verifyPass23LoginIdToken(
   }
   if (options.expectedNonce !== undefined) {
     const actualNonce = typeof payload.nonce === 'string' ? payload.nonce : '';
-    if (!actualNonce || actualNonce !== options.expectedNonce) {
+    const expectedNonce = options.expectedNonce;
+    let diff = actualNonce.length ^ expectedNonce.length;
+    const len = Math.min(actualNonce.length, expectedNonce.length);
+    for (let i = 0; i < len; i++) {
+      diff |= actualNonce.charCodeAt(i) ^ expectedNonce.charCodeAt(i);
+    }
+    if (!actualNonce || diff !== 0) {
       throw new Error('23Pass Login id_token nonce mismatch');
     }
   }
@@ -435,6 +483,26 @@ export async function verifyPass23LoginIdToken(
     );
   }
 
+  const hardwareKeyVerified = payload.hardware_key_verified === true;
+  if (options.requireHardwareKey && !hardwareKeyVerified) {
+    throw new Error(
+      '23Pass Login requires a verified physical FIDO2 security key (hardware_key_verified)',
+    );
+  }
+
+  const parsedRecordsMatchStatus: RecordsMatchStatus | undefined =
+    payload.records_match_status === 'none' ||
+    payload.records_match_status === 'no_match' ||
+    payload.records_match_status === 'close_match' ||
+    payload.records_match_status === 'match'
+      ? payload.records_match_status
+      : undefined;
+
+  const parsedEmail =
+    typeof payload.email === 'string' && payload.email.trim() ? payload.email.trim() : undefined;
+  const parsedEmailVerified =
+    typeof payload.email_verified === 'boolean' ? payload.email_verified : undefined;
+
   const aud = Array.isArray(payload.aud) ? String(payload.aud[0] ?? clientId) : String(payload.aud ?? clientId);
   return {
     sub,
@@ -448,11 +516,17 @@ export async function verifyPass23LoginIdToken(
     amr: Array.isArray(payload.amr) ? payload.amr.filter((x): x is string => typeof x === 'string') : [],
     kyc_verified: true,
     kyc_strength: kycStrength,
+    ...(parsedRecordsMatchStatus ? { records_match_status: parsedRecordsMatchStatus } : {}),
+    ...(typeof payload.hardware_key_verified === 'boolean'
+      ? { hardware_key_verified: hardwareKeyVerified }
+      : {}),
     kyc_lane: typeof payload.kyc_lane === 'string' ? payload.kyc_lane : 'default_id_sms',
     country: typeof payload.country === 'string' ? payload.country : 'AU',
     verified_factors: Array.isArray(payload.verified_factors)
       ? payload.verified_factors.filter((x): x is string => typeof x === 'string')
       : [],
+    ...(parsedEmail ? { email: parsedEmail } : {}),
+    ...(parsedEmailVerified !== undefined ? { email_verified: parsedEmailVerified } : {}),
   };
 }
 
@@ -520,6 +594,7 @@ export async function exchangePass23LoginCode(
     authOrigin: issuer,
     expectedNonce: options.expectedNonce,
     minStrength: options.minStrength,
+    requireHardwareKey: options.requireHardwareKey,
     jwks: options.jwks,
     fetchImpl,
     timeoutMs,
@@ -568,6 +643,19 @@ export async function fetchPass23LoginUserInfo(
     throw new Error(`23Pass Login userinfo request failed: ${errDesc}`);
   }
 
+  const parsedUserInfoRecordsMatchStatus: RecordsMatchStatus | undefined =
+    json.records_match_status === 'none' ||
+    json.records_match_status === 'no_match' ||
+    json.records_match_status === 'close_match' ||
+    json.records_match_status === 'match'
+      ? json.records_match_status
+      : undefined;
+
+  const parsedUserInfoEmail =
+    typeof json.email === 'string' && json.email.trim() ? json.email.trim() : undefined;
+  const parsedUserInfoEmailVerified =
+    typeof json.email_verified === 'boolean' ? json.email_verified : undefined;
+
   return {
     sub: json.sub,
     kyc_verified: json.kyc_verified === true,
@@ -575,11 +663,21 @@ export async function fetchPass23LoginUserInfo(
       typeof json.kyc_strength === 'string' ? json.kyc_strength : undefined,
       'lite',
     ),
+    ...(parsedUserInfoRecordsMatchStatus
+      ? { records_match_status: parsedUserInfoRecordsMatchStatus }
+      : {}),
+    ...(typeof json.hardware_key_verified === 'boolean'
+      ? { hardware_key_verified: json.hardware_key_verified }
+      : {}),
     kyc_lane: typeof json.kyc_lane === 'string' ? json.kyc_lane : 'default_id_sms',
     country: typeof json.country === 'string' ? json.country : 'AU',
     verified_factors: Array.isArray(json.verified_factors)
       ? json.verified_factors.filter((x): x is string => typeof x === 'string')
       : [],
+    ...(parsedUserInfoEmail ? { email: parsedUserInfoEmail } : {}),
+    ...(parsedUserInfoEmailVerified !== undefined
+      ? { email_verified: parsedUserInfoEmailVerified }
+      : {}),
     ...(typeof json.acr === 'string' ? { acr: json.acr } : {}),
     amr: Array.isArray(json.amr) ? json.amr.filter((x): x is string => typeof x === 'string') : [],
   };

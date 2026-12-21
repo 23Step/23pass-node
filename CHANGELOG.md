@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.5.0 — 2026-12-21
+
+- Added `requireHardwareKey` enforcement to 23Pass Login helpers (`buildPass23LoginUrl`, `createPass23LoginRequest`, `verifyPass23LoginIdToken`, `exchangePass23LoginCode`) plus `hardware_key_verified`, `email`, `email_verified`, and `records_match_status` (Confirmation of Payee) claims on `Pass23LoginClaims` and `Pass23LoginUserInfo`.
+- Added signed webhook verification documentation for **23Pass Verify** (`verifyPass23WebhookSignature` / `X-23Pass-Signature`) alongside **23Pass Identity** webhooks.
+- Added Route Guard edge `X-23Pass-CF-AU-VPN` header detection, opt-in `failClosedOnGeoLookupError` enforcement, and cryptographic/OIDC security hardening.
+- Removed deprecated planned AU Government DVS option fields (`dvs_check`).
+
 ## 2.4.0 — 2026-12-18
 
 - Added **23Pass Identity** Verification Sessions & Signed Webhooks SDK helpers (`createIdentitySession`, `getIdentitySession`, `listIdentitySessions`, `cancelIdentitySession`, `redactIdentitySession`, `verify23PassWebhookSignature`) with planned optional AU Government DVS check fields (`options.dvs_check`).

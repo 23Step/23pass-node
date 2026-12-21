@@ -177,6 +177,8 @@ export interface VerifyEdgeJwtOptions {
   clockToleranceSeconds?: number;
   /** When true, rejects classical Ed25519/EdDSA/ES256 tokens and requires ML-DSA-87 / ML-DSA-65. */
   requirePqc?: boolean;
+  /** When explicitly false, rejects `break_glass_unverified` tokens. */
+  allowBreakGlassUnverified?: boolean;
 }
 
 function validateClaims(
@@ -232,6 +234,13 @@ function validateClaims(
   const isBreakGlass = isBreakGlassUnverified || payload.kyc_lane === 'break_glass_id';
 
   if (isBreakGlassUnverified) {
+    if (options.allowBreakGlassUnverified === false) {
+      return {
+        valid: false,
+        code: 'not_kyc_verified',
+        message: 'Unverified break-glass session rejected by policy',
+      };
+    }
     if (payload.kyc_verified !== false) {
       return {
         valid: false,
@@ -309,6 +318,28 @@ function validateClaims(
     };
   }
 
+  const parsedRecordsMatchStatus =
+    !isBreakGlassUnverified &&
+    (payload.records_match_status === 'none' ||
+      payload.records_match_status === 'no_match' ||
+      payload.records_match_status === 'close_match' ||
+      payload.records_match_status === 'match')
+      ? payload.records_match_status
+      : undefined;
+
+  if (
+    (payload.kyc_lane === 'strong_id_sms_bank' || parsedStrength === 'strong') &&
+    parsedRecordsMatchStatus !== undefined &&
+    parsedRecordsMatchStatus !== 'match' &&
+    parsedRecordsMatchStatus !== 'close_match'
+  ) {
+    return {
+      valid: false,
+      code: 'invalid_claims',
+      message: 'Strong verification JWT requires official records match (match or close_match)',
+    };
+  }
+
   if (
     typeof payload.sub !== 'string' ||
     typeof payload.jti !== 'string' ||
@@ -360,6 +391,7 @@ function validateClaims(
             : payload.kyc_lane === 'break_glass_id'
               ? 'standard'
               : undefined),
+      ...(parsedRecordsMatchStatus ? { records_match_status: parsedRecordsMatchStatus } : {}),
       ...(parsedHwk ? { hwk: true } : {}),
       ...(parsedScopes.length > 0 ? { scopes: parsedScopes } : {}),
       ...(parsedSessionMaxAge !== undefined ? { session_max_age: parsedSessionMaxAge } : {}),
@@ -633,6 +665,9 @@ export async function sealEdgeSessionToken(
   if (claims.kyc_strength) {
     compactPayload.kyc_strength = claims.kyc_strength;
   }
+  if (claims.records_match_status && !isBreakGlassUnverified) {
+    compactPayload.records_match_status = claims.records_match_status;
+  }
   if (claims.hwk === true && !isBreakGlassUnverified) {
     compactPayload.hwk = true;
   }
@@ -788,6 +823,13 @@ export async function unsealEdgeSessionToken(
   const isBreakGlass = isBreakGlassUnverified || payload.kyc_lane === 'break_glass_id';
 
   if (isBreakGlassUnverified) {
+    if (options.allowBreakGlassUnverified === false) {
+      return {
+        valid: false,
+        code: 'not_kyc_verified',
+        message: 'Unverified break-glass session rejected by policy',
+      };
+    }
     if (payload.kyc_verified !== false) {
       return {
         valid: false,
@@ -858,6 +900,28 @@ export async function unsealEdgeSessionToken(
     };
   }
 
+  const parsedRecordsMatchStatus =
+    !isBreakGlassUnverified &&
+    (payload.records_match_status === 'none' ||
+      payload.records_match_status === 'no_match' ||
+      payload.records_match_status === 'close_match' ||
+      payload.records_match_status === 'match')
+      ? payload.records_match_status
+      : undefined;
+
+  if (
+    (payload.kyc_lane === 'strong_id_sms_bank' || parsedStrength === 'strong') &&
+    parsedRecordsMatchStatus !== undefined &&
+    parsedRecordsMatchStatus !== 'match' &&
+    parsedRecordsMatchStatus !== 'close_match'
+  ) {
+    return {
+      valid: false,
+      code: 'invalid_claims',
+      message: 'Strong verification session requires official records match (match or close_match)',
+    };
+  }
+
   if (
     typeof payload.sub !== 'string' ||
     typeof payload.jti !== 'string' ||
@@ -903,6 +967,7 @@ export async function unsealEdgeSessionToken(
             : payload.kyc_lane === 'break_glass_id'
               ? 'standard'
               : undefined),
+      ...(parsedRecordsMatchStatus ? { records_match_status: parsedRecordsMatchStatus } : {}),
       ...(parsedHwk ? { hwk: true } : {}),
       ...(parsedScopes.length > 0 ? { scopes: parsedScopes } : {}),
       ...(parsedSessionMaxAge !== undefined ? { session_max_age: parsedSessionMaxAge } : {}),
@@ -1030,4 +1095,104 @@ export async function signProbeResponseProof(
     ),
   );
   return toBase64Url(new Uint8Array(sig));
+}
+
+function bytesToHexLower(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i]!.toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+async function computeWebhookHmacHex(secret: string, signingInput: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, encoder.encode(signingInput));
+  return bytesToHexLower(new Uint8Array(sig));
+}
+
+function constantTimeHexEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+export interface VerifyPass23WebhookSignatureOptions {
+  /** Maximum allowed replay / clock skew window in seconds (default 300s = 5 minutes). */
+  toleranceSeconds?: number;
+  /** Override current Unix timestamp in seconds (primarily for unit tests). */
+  nowUnixSeconds?: number;
+}
+
+export interface VerifyPass23WebhookSignatureResult {
+  valid: boolean;
+  timestamp?: number;
+  reason?:
+    | 'missing_signature_header'
+    | 'missing_webhook_secret'
+    | 'malformed_signature_header'
+    | 'timestamp_out_of_tolerance'
+    | 'signature_mismatch';
+}
+
+/**
+ * Verifies a 23Pass Verify webhook `X-23Pass-Signature` header (`t=<unix>,v1=<hmac_hex>[,v1=...]`)
+ * in constant time with replay-window enforcement (Web Crypto — Node 18+, Workers, Edge).
+ */
+export async function verifyPass23WebhookSignature(
+  rawBody: string,
+  signatureHeader: string | null | undefined,
+  webhookSecret: string,
+  options: VerifyPass23WebhookSignatureOptions = {},
+): Promise<VerifyPass23WebhookSignatureResult> {
+  if (!signatureHeader || !signatureHeader.trim()) {
+    return { valid: false, reason: 'missing_signature_header' };
+  }
+  const cleanSecret = webhookSecret.trim();
+  if (!cleanSecret) {
+    return { valid: false, reason: 'missing_webhook_secret' };
+  }
+
+  let timestamp: number | null = null;
+  const v1Signatures: string[] = [];
+  for (const part of signatureHeader.split(',')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (key === 't') {
+      const parsed = Number(val);
+      if (Number.isInteger(parsed) && parsed > 0) {
+        timestamp = parsed;
+      }
+    } else if (key === 'v1' && /^[0-9a-f]{64}$/i.test(val)) {
+      v1Signatures.push(val.toLowerCase());
+    }
+  }
+
+  if (!timestamp || v1Signatures.length === 0) {
+    return { valid: false, reason: 'malformed_signature_header' };
+  }
+
+  const now = options.nowUnixSeconds ?? Math.floor(Date.now() / 1000);
+  const tolerance = options.toleranceSeconds ?? 300;
+  if (tolerance >= 0 && Math.abs(now - timestamp) > tolerance) {
+    return { valid: false, timestamp, reason: 'timestamp_out_of_tolerance' };
+  }
+
+  const expectedHex = await computeWebhookHmacHex(cleanSecret, `${timestamp}.${rawBody}`);
+  const matched = v1Signatures.some((sig) => constantTimeHexEqual(sig, expectedHex));
+  if (!matched) {
+    return { valid: false, timestamp, reason: 'signature_mismatch' };
+  }
+  return { valid: true, timestamp };
 }

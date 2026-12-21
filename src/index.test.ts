@@ -10,6 +10,7 @@ import {
   createProbeChallenge,
   signProbeResponseProof,
   verifyPass23Token,
+  verifyPass23WebhookSignature,
   type CloudflareExecutionContextLike,
   type CloudflareIncomingRequest,
   type CloudflareRequestCf,
@@ -1247,7 +1248,7 @@ describe('@23pass/node Route Guard Middleware & Action Widget Verifier', () => {
       const body = (await forgedRes.response.json()) as { error?: string };
       expect(body.error).toBe('Missing pass_token');
     }
-    expect(seenSdkHeader).toBe('@23pass/node/2.4.0');
+    expect(seenSdkHeader).toBe('@23pass/node/2.5.0');
 
     // 2. Valid signed probe succeeds with cryptographic proof even in monitor mode
     const validChallenge = await createProbeChallenge(secretKey);
@@ -1262,7 +1263,7 @@ describe('@23pass/node Route Guard Middleware & Action Widget Verifier', () => {
       const body = (await probeRes.response.json()) as Record<string, unknown>;
       expect(body.ok).toBe(true);
       expect(body.sdk).toBe('@23pass/node');
-      expect(body.sdk_version).toBe('2.4.0');
+      expect(body.sdk_version).toBe('2.5.0');
       expect(body.site_key).toBe(siteKey);
       expect(body.mode).toBe('monitor');
       expect(body.policy_etag).toBe('"probe-etag-1"');
@@ -2618,6 +2619,36 @@ describe('@23pass/node Route Guard Middleware & Action Widget Verifier', () => {
     }
   });
 
+  it('verifies X-23Pass-Signature HMAC-SHA256 headers including dual-signature rotation & replay checks', async () => {
+    const secret = 'whsec_test_middleware_secret_1234567890';
+    const rawBody = JSON.stringify({ id: 'whd_sdk1', event: 'request.verified' });
+    const ts = 1_790_000_000;
+    const key = await crypto.subtle.importKey(
+      'raw',
+      testEncoder.encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign'],
+    );
+    const sigBuf = await crypto.subtle.sign('HMAC', key, testEncoder.encode(`${ts}.${rawBody}`));
+    const sigHex = Array.from(new Uint8Array(sigBuf))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    const header = `t=${ts},v1=${'0'.repeat(64)},v1=${sigHex}`;
+
+    expect(
+      await verifyPass23WebhookSignature(rawBody, header, secret, { nowUnixSeconds: ts + 30 }),
+    ).toEqual({ valid: true, timestamp: ts });
+
+    expect(
+      await verifyPass23WebhookSignature(rawBody, header, secret, { nowUnixSeconds: ts + 600 }),
+    ).toEqual({ valid: false, timestamp: ts, reason: 'timestamp_out_of_tolerance' });
+
+    expect(
+      await verifyPass23WebhookSignature(`${rawBody}!`, header, secret, { nowUnixSeconds: ts + 30 }),
+    ).toEqual({ valid: false, timestamp: ts, reason: 'signature_mismatch' });
+  });
+
   it('hardens route-matcher globs, ReDoS resistance, case-insensitivity, matrix params, bypass_paths traversal, and IPv6 CIDR allowlists (CRIT-11, HIGH-24)', async () => {
     const {
       canonicalizePathname,
@@ -2932,5 +2963,248 @@ describe('@23pass/node Route Guard Middleware & Action Widget Verifier', () => {
         'short',
       ),
     ).rejects.toThrow(/at least 16 characters/i);
+  });
+
+  it('honors edge X-23Pass-CF-AU-VPN header and opt-in failClosedOnGeoLookupError for pinned CDNs', async () => {
+    const authOrigin = 'https://auth.23pass.com';
+    const secretKey = 'sk_live_edge_vpn_test_secret_12345';
+    const nowSec = Math.floor(Date.now() / 1000);
+    const snapshot = {
+      version: 1 as const,
+      site_key: 'pk_live_edge_vpn',
+      hostname: 'bank.example.com.au',
+      display_name: 'Bank',
+      status: 'active' as const,
+      mode: 'enforce' as const,
+      route_strategy: 'protect_listed' as const,
+      protected_routes: [{ pattern: '/banking/*', methods: [], gate_policy: 'foreign_only' as const }],
+      gate_policy: 'foreign_only' as const,
+      min_identity_strength: 'standard' as const,
+      session_ttl_days: 30,
+      block_au_vpns: true,
+      allow_verified_bots: false,
+      fail_open: false,
+      allowed_bot_categories: [],
+      bypass_paths: [],
+      ip_allowlist: [],
+      auth_origin: authOrigin,
+      jwks: { keys: [] },
+      au_vpn_asns: [9009],
+      geo_token: 'g1.eyJzayI6InBrX2xpdmVfZWRnZV92cG4ifQ.sig0123456789abcdef',
+      updated_at: new Date().toISOString(),
+    };
+
+    const failingGeoFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/api/v1/policy')) {
+        return new Response(JSON.stringify(snapshot), { status: 200 });
+      }
+      if (url.endsWith('/api/v1/geo')) {
+        return new Response(JSON.stringify({ error: 'geo_db_unavailable' }), { status: 503 });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    // 1. Edge X-23Pass-CF-AU-VPN: 1 forces verification (reason=au_vpn) even on unlisted ASN
+    const guardDefault = new Pass23Guard({
+      siteKey: snapshot.site_key,
+      secretKey,
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      fetchImpl: failingGeoFetch,
+    });
+    const edgeFlagRes = await guardDefault.evaluateRequest(
+      new Request('https://bank.example.com.au/banking/accounts', {
+        headers: {
+          Accept: 'text/html',
+          'CF-IPCountry': 'AU',
+          'CF-Connecting-IP': '103.216.220.102',
+          'X-23Pass-CF-ASN': '64512',
+          'X-23Pass-CF-AU-VPN': '1',
+        },
+      }),
+    );
+    expect(edgeFlagRes.action).toBe('respond');
+    if (edgeFlagRes.action === 'respond') {
+      expect(edgeFlagRes.response.status).toBe(302);
+      expect(edgeFlagRes.response.headers.get('Location')).toContain('reason=au_vpn');
+    }
+
+    // 2. Default pinned CDN stays fail-open for AU residential when /api/v1/geo returns 503
+    const failOpenRes = await guardDefault.evaluateRequest(
+      new Request('https://bank.example.com.au/banking/accounts', {
+        headers: {
+          Accept: 'text/html',
+          'CF-IPCountry': 'AU',
+          'CF-Connecting-IP': '1.128.0.1',
+        },
+      }),
+    );
+    expect(failOpenRes.action).toBe('allow');
+    if (failOpenRes.action === 'allow') {
+      expect(failOpenRes.context.decision).toBe('domestic_fastpath');
+    }
+
+    // 3. Opt-in failClosedOnGeoLookupError fails closed with reason=geo_unverified when /api/v1/geo fails
+    const guardStrict = new Pass23Guard({
+      siteKey: snapshot.site_key,
+      secretKey,
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      failClosedOnGeoLookupError: true,
+      fetchImpl: failingGeoFetch,
+    });
+    const failClosedRes = await guardStrict.evaluateRequest(
+      new Request('https://bank.example.com.au/banking/accounts', {
+        headers: {
+          Accept: 'text/html',
+          'CF-IPCountry': 'AU',
+          'CF-Connecting-IP': '1.128.0.1',
+        },
+      }),
+    );
+    expect(failClosedRes.action).toBe('respond');
+    if (failClosedRes.action === 'respond') {
+      expect(failClosedRes.response.status).toBe(302);
+      expect(failClosedRes.response.headers.get('Location')).toContain('reason=geo_unverified');
+    }
+
+    // 4. Existing verified AU session cookie is preserved even when failClosedOnGeoLookupError fires
+    const existingCookie = await sealEdgeSessionToken(
+      {
+        iss: authOrigin,
+        sub: 'usr_aussie_ok',
+        aud: 'bank.example.com.au',
+        iat: nowSec - 60,
+        exp: nowSec + 3600,
+        jti: 'jti_aussie_ok',
+        kyc_verified: true,
+        kyc_lane: 'default_id_sms',
+        kyc_strength: 'standard',
+        country: 'AU',
+        session_country: 'AU',
+        token_use: 'session',
+      },
+      secretKey,
+    );
+    const cookieRes = await guardStrict.evaluateRequest(
+      new Request('https://bank.example.com.au/banking/accounts', {
+        headers: {
+          Accept: 'text/html',
+          'CF-IPCountry': 'AU',
+          'CF-Connecting-IP': '1.128.0.1',
+          Cookie: `__Host-23pass_session=${existingCookie}`,
+        },
+      }),
+    );
+    expect(cookieRes.action).toBe('allow');
+    if (cookieRes.action === 'allow') {
+      expect(cookieRes.context.decision).toBe('verified_cookie');
+    }
+  });
+
+  it('blocks %25 bypass_paths, ignores spoofed ASN headers when running pinned-CDN AU-VPN geo lookups, and fails closed in auto mode on missing IP', async () => {
+    const authOrigin = 'https://auth.23pass.com';
+    let geoLookupCalls = 0;
+
+    const basePolicy = {
+      version: 1,
+      site_key: 'pk_live_sec_mw',
+      hostname: 'bank.example.com.au',
+      display_name: 'Bank Example',
+      status: 'active' as const,
+      mode: 'enforce' as const,
+      route_strategy: 'protect_listed' as const,
+      protected_routes: [
+        { pattern: '/banking/*', methods: [], gate_policy: 'foreign_only' as const, unauth_action: 'auto' as const },
+      ],
+      bypass_paths: ['/banking/public/*'],
+      gate_policy: 'foreign_only' as const,
+      min_identity_strength: 'standard' as const,
+      session_ttl_days: 30,
+      block_au_vpns: true,
+      allow_verified_bots: false,
+      fail_open: false,
+      allowed_bot_categories: [],
+      ip_allowlist: [],
+      jwks: { keys: [] },
+      geo_token: 'g1.eyJzayI6InBrX2xpdmVfc2VjX213In0.sig0123456789abcdef',
+      au_vpn_asns: [212238],
+      auth_origin: authOrigin,
+      updated_at: new Date().toISOString(),
+    };
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/v1/policy')) {
+        return new Response(JSON.stringify(basePolicy), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/v1/geo')) {
+        geoLookupCalls += 1;
+        return new Response(JSON.stringify({ country: 'AU', asn: 212238, is_au_vpn: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('Not found', { status: 404 });
+    };
+
+    // 1. Double-encoded %25 under bypass_paths MUST NOT bypass protection
+    const cfGuard = new Pass23Guard({
+      siteKey: 'pk_live_sec_mw',
+      secretKey: 'sk_live_sec_mw_secret',
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      fetchImpl: mockFetch,
+    });
+    const doubleEnc = await cfGuard.evaluateRequest(
+      new Request('https://bank.example.com.au/banking/public/%252e%252e/admin', {
+        headers: { 'CF-IPCountry': 'US', Accept: 'application/json' },
+      }),
+    );
+    expect(doubleEnc.action).toBe('respond');
+    if (doubleEnc.action === 'respond') expect(doubleEnc.response.status).toBe(401);
+
+    // 2. Spoofed X-23Pass-CF-ASN: 1221 MUST NOT suppress /api/v1/geo AU-VPN lookup on pinned CDN
+    const spoofedAsnRes = await cfGuard.evaluateRequest(
+      new Request('https://bank.example.com.au/banking/accounts', {
+        headers: {
+          'CF-IPCountry': 'AU',
+          'CF-Connecting-IP': '103.216.220.5',
+          'X-23Pass-CF-ASN': '1221',
+          Accept: 'application/json',
+        },
+      }),
+    );
+    expect(geoLookupCalls).toBe(1);
+    expect(spoofedAsnRes.action).toBe('respond');
+    if (spoofedAsnRes.action === 'respond') expect(spoofedAsnRes.response.status).toBe(401);
+
+    // 3. Auto mode with geo_token and missing/private IP blocks spoofed CF-IPCountry: AU domestic fast-path
+    const autoGuard = new Pass23Guard({
+      siteKey: 'pk_live_sec_mw',
+      secretKey: 'sk_live_sec_mw_secret',
+      authOrigin,
+      trustedGeoProvider: 'auto',
+      fetchImpl: mockFetch,
+    });
+    const spoofedAutoAu = await autoGuard.evaluateRequest(
+      new Request('https://bank.example.com.au/banking/accounts', {
+        headers: {
+          'CF-IPCountry': 'AU',
+          'X-Forwarded-For': '10.0.0.5',
+          Accept: 'application/json',
+        },
+      }),
+    );
+    expect(spoofedAutoAu.action).toBe('respond');
+    if (spoofedAutoAu.action === 'respond') {
+      expect(spoofedAutoAu.response.status).toBe(401);
+      const body = (await spoofedAutoAu.response.json()) as { verify_url?: string };
+      expect(body.verify_url).toContain('reason=geo_unverified');
+    }
   });
 });
