@@ -1,6 +1,6 @@
 # @23pass/node — Official 23Pass™ Node.js & Edge SDK
 
-Official **23Pass Identity** Verification Sessions & Webhooks client, **Route Guard** middleware, **Action Widget** verifier, **23Pass Verify** webhook verifier, and **23Pass™ Login** (`"Continue with 23Pass™"` OIDC + PKCE) SDK for **[23Pass™](https://23pass.com.au)** — verified Australian human identity and drop-in 3FA/4FA with zero DNS changes and zero reverse proxy cutover.
+Official **23Pass Identity** Verification Sessions & Webhooks client, **Site Guard** (**Route Guard** middleware + **Action Guard** verifier), **23Pass Verify** webhook verifier, and **23Pass™ Login** (`"Continue with 23Pass™"` OIDC + PKCE) SDK for **[23Pass™](https://23pass.com.au)** — verified Australian human identity and drop-in 3FA/4FA with zero DNS changes and zero reverse proxy cutover.
 
 Works across **Node.js 18+**, **Express**, **Next.js (Node & Edge)**, **Hono**, **Cloudflare Workers**, **Cloudflare Pages Functions**, **Bun**, and **Deno** using standard Web Crypto APIs.
 
@@ -119,7 +119,7 @@ app.use(
 );
 ```
 
-### Action Widget Server Verification (`verifyPass23Token`)
+### Action Guard Server Verification (`verifyPass23Token`)
 
 Pair with `@23pass/js` or `<script src="https://auth.23pass.com/sdk.js" async defer></script>`:
 

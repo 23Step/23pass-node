@@ -922,7 +922,7 @@ function appendClearCookiesToResponse(response: Response, clearCookies?: string[
 }
 
 /**
- * Action Widget server-side helper: verifies a one-time `23pass_token` submitted by the browser SDK
+ * Action Guard server-side helper: verifies a one-time `23pass_token` submitted by the browser SDK
  * against `POST https://auth.23pass.com/api/v1/verify` with zero local crypto setup.
  */
 export async function verifyPass23Token(

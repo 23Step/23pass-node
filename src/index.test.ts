@@ -99,7 +99,7 @@ function makeCfRequest(
   return req as CloudflareIncomingRequest;
 }
 
-describe('@23pass/node Route Guard Middleware & Action Widget Verifier', () => {
+describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifier)', () => {
   it('syncs live policy via ETag, enforces selective routes, redeems ML-DSA-87 callback offline, and revokes on geo jump', async () => {
     const bundle = await generateTestMlDsa87Bundle();
     const authOrigin = 'https://auth.23pass.com.au';
@@ -303,7 +303,7 @@ describe('@23pass/node Route Guard Middleware & Action Widget Verifier', () => {
     }
   });
 
-  it('adapts cleanly to Express middleware and Action Widget verifyPass23Token', async () => {
+  it('adapts cleanly to Express middleware and Action Guard verifyPass23Token', async () => {
     const middleware = createExpressMiddleware({
       siteKey: 'pk_live_express',
       secretKey: 'sk_live_express_secret_1234',
@@ -2283,7 +2283,7 @@ describe('@23pass/node Route Guard Middleware & Action Widget Verifier', () => {
     expect(workerRes.status).toBe(200);
     expect(workerContextHwk).toBe(true);
 
-    // 3. Action Widget helper verifyPass23Token forwards require_hardware_key in request body
+    // 3. Action Guard helper verifyPass23Token forwards require_hardware_key in request body
     let capturedBody: Record<string, unknown> = {};
     const mockFetch: typeof fetch = async (_url, init) => {
       capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
