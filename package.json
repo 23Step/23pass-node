@@ -1,6 +1,6 @@
 {
   "name": "@23pass/node",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "description": "Official 23Pass Identity Sessions & Webhooks, Site Guard (Route Guard Middleware + Action Guard Verifier) & 23Pass Login (OIDC + PKCE) SDK for Express, Next.js, Hono, Cloudflare Workers/Pages, Fastify & Web Fetch — live Dashboard route sync with <0.1 ms local AES-256-GCM cookies and post-quantum ML-DSA-87 verification",
   "license": "MIT",
   "author": "23Pass <support@23pass.com.au>",
@@ -16,15 +16,23 @@
     "access": "public"
   },
   "type": "module",
+  "sideEffects": false,
   "engines": {
     "node": ">=18.0.0"
   },
-  "main": "./dist/index.js",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
     }
   },
   "files": [
@@ -34,7 +42,7 @@
     "SECURITY.md"
   ],
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && tsc -p tsconfig.build.json --module CommonJS --moduleResolution Node10 --outDir dist/cjs && node -e \"require('node:fs').writeFileSync('dist/cjs/package.json', JSON.stringify({ type: 'commonjs' }) + '\\n')\"",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
     "prepublishOnly": "npm run typecheck && npm test && npm run build"
@@ -62,11 +70,12 @@
     "cloudflare-pages",
     "security",
     "pqc",
-    "ml-dsa"
+    "ml-dsa",
+    "typescript"
   ],
   "devDependencies": {
     "@types/node": "^22.15.0",
     "typescript": "^5.8.3",
-    "vitest": "^3.2.4"
+    "vitest": "^4.1.12"
   }
 }

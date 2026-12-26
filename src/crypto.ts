@@ -2,14 +2,14 @@ import {
   createLocalJWKSet,
   jwtVerify,
   errors as joseErrors,
-  type JWK,
-  type JSONWebKeySet,
 } from 'jose';
 import { ml_dsa65, ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { normalizeHostname } from './route-matcher.js';
 import type { Pass23EdgeJwtClaims } from './types.js';
 
-export type { JWK, JSONWebKeySet } from 'jose';
+export type JWK = import('jose', { with: { 'resolution-mode': 'import' } }).JWK;
+export type JSONWebKeySet = import('jose', { with: { 'resolution-mode': 'import' } }).JSONWebKeySet;
+export type JoseLocalJWKSet = import('jose', { with: { 'resolution-mode': 'import' } }).LocalJWKSet;
 
 export type PqcSigningAlg = 'ML-DSA-87' | 'ML-DSA-65';
 export type ClassicalSigningAlg = 'Ed25519' | 'EdDSA' | 'ES256';
@@ -38,7 +38,12 @@ export function toBase64Url(bytes: Uint8Array): string {
     const slice = bytes.subarray(i, Math.min(i + CHUNK, bytes.length));
     binary += String.fromCharCode(...slice);
   }
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const b64 = btoa(binary).replace(/\+/g, '-').replace(/\//g, '_');
+  let end = b64.length;
+  while (end > 0 && b64.charCodeAt(end - 1) === 61 /* '=' */) {
+    end -= 1;
+  }
+  return end === b64.length ? b64 : b64.slice(0, end);
 }
 
 export function fromBase64Url(input: string): Uint8Array {
@@ -89,7 +94,7 @@ export interface CachedPqcPublicKey {
 }
 
 export interface LocalJwkResolver {
-  readonly joseResolver: ReturnType<typeof createLocalJWKSet> | null;
+  readonly joseResolver: JoseLocalJWKSet | null;
   readonly pqcKeys: readonly CachedPqcPublicKey[];
   readonly pqcKeysByKid: ReadonlyMap<string, CachedPqcPublicKey>;
 }
@@ -177,6 +182,8 @@ export interface VerifyEdgeJwtOptions {
   clockToleranceSeconds?: number;
   /** When true, rejects classical Ed25519/EdDSA/ES256 tokens and requires ML-DSA-87 / ML-DSA-65. */
   requirePqc?: boolean;
+  /** Optional expected `token_use` claim (e.g. `'session'`, `'callback'`, `'sdk_action'`). */
+  expectedTokenUse?: 'session' | 'callback' | 'sdk_action';
   /** When explicitly false, rejects `break_glass_unverified` tokens. */
   allowBreakGlassUnverified?: boolean;
 }
@@ -215,6 +222,7 @@ function validateClaims(
   if (
     payload.kyc_lane !== 'default_id_sms' &&
     payload.kyc_lane !== 'default_id_bank' &&
+    payload.kyc_lane !== 'default_id_hardened' &&
     payload.kyc_lane !== 'lite_sms' &&
     payload.kyc_lane !== 'lite_bank' &&
     payload.kyc_lane !== 'strong_id_sms_bank' &&
@@ -360,6 +368,14 @@ function validateClaims(
       ? payload.token_use
       : undefined;
 
+  if (options.expectedTokenUse && parsedTokenUse !== options.expectedTokenUse) {
+    return {
+      valid: false,
+      code: 'invalid_claims',
+      message: `JWT token_use "${String(parsedTokenUse ?? '')}" does not match expected "${options.expectedTokenUse}"`,
+    };
+  }
+
   const parsedScopes =
     !isBreakGlassUnverified && Array.isArray(payload.scopes)
       ? payload.scopes
@@ -370,6 +386,15 @@ function validateClaims(
           .map((s) => s.trim())
       : [];
   const parsedHwk = !isBreakGlassUnverified && payload.hwk === true ? true : undefined;
+  const parsedEmailPolicyHash =
+    !isBreakGlassUnverified &&
+    typeof payload.email_policy_hash === 'string' &&
+    payload.email_policy_hash.trim().length > 0 &&
+    payload.email_policy_hash.trim().length <= 64
+      ? payload.email_policy_hash.trim()
+      : undefined;
+  const parsedEmailVerified =
+    !isBreakGlassUnverified && payload.email_verified === true ? true : undefined;
 
   return {
     valid: true,
@@ -400,6 +425,8 @@ function validateClaims(
         : {}),
       ...(parsedBreakGlassCode ? { break_glass_code: parsedBreakGlassCode } : {}),
       country: typeof payload.country === 'string' ? payload.country : 'AU',
+      ...(parsedEmailPolicyHash ? { email_policy_hash: parsedEmailPolicyHash } : {}),
+      ...(parsedEmailVerified ? { email_verified: true } : {}),
       ...(parsedTokenUse ? { token_use: parsedTokenUse } : {}),
     },
   };
@@ -705,6 +732,12 @@ export async function sealEdgeSessionToken(
   if (claims.session_au_vpn === true) {
     compactPayload.session_au_vpn = true;
   }
+  if (typeof claims.email_policy_hash === 'string' && claims.email_policy_hash.trim().length > 0 && !isBreakGlassUnverified) {
+    compactPayload.email_policy_hash = claims.email_policy_hash.trim().slice(0, 64);
+  }
+  if (claims.email_verified === true && !isBreakGlassUnverified) {
+    compactPayload.email_verified = true;
+  }
 
   const plaintext = encoder.encode(JSON.stringify(compactPayload));
   const aad = buildSessionAad(aud, claims.iss);
@@ -806,6 +839,7 @@ export async function unsealEdgeSessionToken(
   if (
     payload.kyc_lane !== 'default_id_sms' &&
     payload.kyc_lane !== 'default_id_bank' &&
+    payload.kyc_lane !== 'default_id_hardened' &&
     payload.kyc_lane !== 'lite_sms' &&
     payload.kyc_lane !== 'lite_bank' &&
     payload.kyc_lane !== 'strong_id_sms_bank' &&
@@ -930,6 +964,31 @@ export async function unsealEdgeSessionToken(
     return { valid: false, code: 'invalid_claims', message: 'Session missing required claims' };
   }
 
+  const parsedTokenUse =
+    payload.token_use === 'session' ||
+    payload.token_use === 'callback' ||
+    payload.token_use === 'sdk_action'
+      ? payload.token_use
+      : payload.token_use === undefined
+        ? 'session'
+        : undefined;
+
+  if (parsedTokenUse !== 'session') {
+    return {
+      valid: false,
+      code: 'invalid_claims',
+      message: `Session carries invalid token_use "${String(payload.token_use ?? '')}"`,
+    };
+  }
+
+  if (options.expectedTokenUse && parsedTokenUse !== options.expectedTokenUse) {
+    return {
+      valid: false,
+      code: 'invalid_claims',
+      message: `Session token_use "${parsedTokenUse}" does not match expected "${options.expectedTokenUse}"`,
+    };
+  }
+
   const parsedSessionCountry =
     typeof payload.session_country === 'string' && /^[A-Z]{2}$/.test(payload.session_country)
       ? payload.session_country
@@ -946,6 +1005,15 @@ export async function unsealEdgeSessionToken(
           .map((s) => s.trim())
       : [];
   const parsedHwk = !isBreakGlassUnverified && payload.hwk === true ? true : undefined;
+  const parsedEmailPolicyHash =
+    !isBreakGlassUnverified &&
+    typeof payload.email_policy_hash === 'string' &&
+    payload.email_policy_hash.trim().length > 0 &&
+    payload.email_policy_hash.trim().length <= 64
+      ? payload.email_policy_hash.trim()
+      : undefined;
+  const parsedEmailVerified =
+    !isBreakGlassUnverified && payload.email_verified === true ? true : undefined;
 
   return {
     valid: true,
@@ -976,6 +1044,8 @@ export async function unsealEdgeSessionToken(
         : {}),
       ...(parsedBreakGlassCode ? { break_glass_code: parsedBreakGlassCode } : {}),
       country: typeof payload.country === 'string' ? payload.country : 'AU',
+      ...(parsedEmailPolicyHash ? { email_policy_hash: parsedEmailPolicyHash } : {}),
+      ...(parsedEmailVerified ? { email_verified: true } : {}),
       ...(parsedSessionCountry ? { session_country: parsedSessionCountry } : {}),
       ...(parsedSessionAuVpn ? { session_au_vpn: true } : {}),
       token_use: 'session',
@@ -1012,13 +1082,36 @@ async function importProbeHmacKey(secretKey: string): Promise<CryptoKey> {
   return cached;
 }
 
+export interface CreateProbeChallengeOptions {
+  nowSec?: number;
+  nonce?: string;
+}
+
+export interface ProbeChallengeResult {
+  header: string;
+  tsSec: number;
+  nonce: string;
+}
+
+export type VerifyProbeChallengeResult =
+  | { valid: true; tsSec: number; nonce: string }
+  | { valid: false };
+
+export interface SignProbeResponseProofInput {
+  tsSec: number;
+  nonce: string;
+  siteKey: string;
+  mode: string;
+  policyEtag: string;
+}
+
 /**
  * Generates an authenticated `X-23Pass-Probe` header (`v1.<ts>.<nonce>.<hmac>`) using `secretKey`.
  */
 export async function createProbeChallenge(
   secretKey: string,
-  options?: { nowSec?: number; nonce?: string },
-): Promise<{ header: string; tsSec: number; nonce: string }> {
+  options?: CreateProbeChallengeOptions,
+): Promise<ProbeChallengeResult> {
   const tsSec = Math.floor(options?.nowSec ?? Date.now() / 1000);
   let nonce = options?.nonce;
   if (!nonce) {
@@ -1047,7 +1140,7 @@ export async function verifyProbeChallenge(
   headerValue: string | null | undefined,
   secretKey: string,
   nowSec = Math.floor(Date.now() / 1000),
-): Promise<{ valid: true; tsSec: number; nonce: string } | { valid: false }> {
+): Promise<VerifyProbeChallengeResult> {
   if (!headerValue || !secretKey) return { valid: false };
   const parts = headerValue.trim().split('.');
   if (parts.length !== 4 || parts[0] !== 'v1') return { valid: false };
@@ -1083,7 +1176,7 @@ export async function verifyProbeChallenge(
  * Signs the middleware integration probe proof bound to `(tsSec, nonce, siteKey, mode, policyEtag)`.
  */
 export async function signProbeResponseProof(
-  input: { tsSec: number; nonce: string; siteKey: string; mode: string; policyEtag: string },
+  input: SignProbeResponseProofInput,
   secretKey: string,
 ): Promise<string> {
   const key = await importProbeHmacKey(secretKey);

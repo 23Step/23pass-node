@@ -57,6 +57,7 @@ describe('@23pass/node — 23Pass Identity API & Webhook helpers', () => {
       secretKey: 'sk_live_test_123456',
       type: 'age_check',
       minAge: 21,
+      expectedPairwiseSub: 'p23id_0123456789abcdef0123456789ab',
       returnUrl: 'https://app.example.com.au/done',
       options: { allow_returning_passkey: true },
       apiOrigin: 'https://app.23pass.com.au',
@@ -68,6 +69,7 @@ describe('@23pass/node — 23Pass Identity API & Webhook helpers', () => {
     expect(JSON.parse(calls[0]!.body!)).toMatchObject({
       type: 'age_check',
       min_age: 21,
+      expected_pairwise_sub: 'p23id_0123456789abcdef0123456789ab',
       return_url: 'https://app.example.com.au/done',
       options: { allow_returning_passkey: true },
     });
@@ -126,5 +128,40 @@ describe('@23pass/node — 23Pass Identity API & Webhook helpers', () => {
     });
     expect(stale.valid).toBe(false);
     expect(stale.reason).toBe('timestamp_out_of_tolerance');
+  });
+
+  it('rejects insecure or credential-bearing apiOrigin URLs and normalizes trailing slashes linearly', async () => {
+    const mockFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ id: 'ids_02', status: 'requires_input' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+
+    await expect(
+      getIdentitySession({
+        secretKey: 'sk_live_test_123456',
+        sessionId: 'ids_02',
+        apiOrigin: 'http://evil.example.com',
+        fetchImpl: mockFetch,
+      }),
+    ).rejects.toThrow(/https:\/\//);
+
+    await expect(
+      getIdentitySession({
+        secretKey: 'sk_live_test_123456',
+        sessionId: 'ids_02',
+        apiOrigin: 'https://user:pass@app.23pass.com.au',
+        fetchImpl: mockFetch,
+      }),
+    ).rejects.toThrow(/embedded credentials/);
+
+    const started = performance.now();
+    await getIdentitySession({
+      secretKey: 'sk_live_test_123456',
+      sessionId: 'ids_02',
+      apiOrigin: `https://app.23pass.com.au${'/'.repeat(50_000)}`,
+      fetchImpl: mockFetch,
+    });
+    expect(performance.now() - started).toBeLessThan(250);
   });
 });

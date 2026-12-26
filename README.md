@@ -27,7 +27,7 @@ npm install @23pass/node
 
 ## Quick Start
 
-Set your keys from the [23Pass Dashboard](https://app.23pass.com.au/admin?tab=quickstart) as environment variables (never commit `PASS23_SECRET_KEY`):
+Set your keys from the [23Pass Dashboard](https://app.23pass.com.au/admin/quickstart) as environment variables (never commit `PASS23_SECRET_KEY`):
 
 ```bash
 PASS23_SITE_KEY=pk_live_...
@@ -106,9 +106,9 @@ export const onRequest = createCloudflarePagesMiddleware<Env>((env) => ({
 
 ```ts
 import { Hono } from 'hono';
-import { createHonoMiddleware } from '@23pass/node';
+import { createHonoMiddleware, type Pass23HonoVariables } from '@23pass/node';
 
-const app = new Hono();
+const app = new Hono<{ Variables: Pass23HonoVariables }>();
 
 app.use(
   '*',
@@ -117,6 +117,8 @@ app.use(
     secretKey: process.env.PASS23_SECRET_KEY!,
   }),
 );
+
+app.get('/admin', (c) => c.json({ verification: c.get('pass23') }));
 ```
 
 ### Action Guard Server Verification (`verifyPass23Token`)
@@ -178,9 +180,9 @@ if (verified.valid) {
 }
 ```
 
-### 23Pass Verify Signed Webhooks (`verifyPass23WebhookSignature`)
+### 23Verify™ Signed Webhooks (`verifyPass23WebhookSignature`)
 
-Verify signed retried webhooks from **23Pass Verify** (`verify.23pass.com.au`, `X-23Pass-Signature: t=<unix>,v1=<hex>`):
+Verify signed retried webhooks from standalone **23Verify™** (`23verify.com.au`, `X-23Pass-Signature: t=<unix>,v1=<hex>`):
 
 ```ts
 import { verifyPass23WebhookSignature } from '@23pass/node';
@@ -227,12 +229,20 @@ const result = await exchangePass23LoginCode({
 // result.claims -> { sub (pairwise), kyc_verified: true, kyc_strength, hardware_key_verified, records_match_status, email, email_verified, country: 'AU', amr, verified_factors }
 ```
 
+## TypeScript Support
+
+`@23pass/node` ships strict, built-in TypeScript declarations for both **ESM** (`import`) and **CommonJS** (`require` on Node.js 20.19+ / 22+) across `Node16`, `NodeNext`, `Bundler`, and legacy `Node` module resolution:
+
+- **Express:** Automatically augments global `Express.Request` with `pass23?: Pass23RequestContext` so `req.pass23` is typed in downstream handlers with no manual declaration merging.
+- **Hono:** `createHonoMiddleware()` works seamlessly with both untyped `new Hono()` and strictly typed `new Hono<{ Bindings: Env; Variables: Pass23HonoVariables }>()`.
+- **Cloudflare Workers & Pages:** `createCloudflareWorkerHandler()` and `createCloudflarePagesMiddleware()` accept native `@cloudflare/workers-types` `Request` and `ExecutionContext` without casts.
+
 ## Security Notes
 
 - **Works on any host or CDN (privacy-preserving regional & VPN detection):** On Cloudflare Workers and Pages, native `request.cf` metadata is used directly (`0 ms`). On standard origin servers (Express, Next.js, Hono, VPS, PaaS) or CDNs that do not expose network-type metadata, `@23pass/node` automatically evaluates truncated IPv4 `/24` and IPv6 `/48` prefixes with a 15-minute local LRU cache (`< 0.1 ms` warm, zero raw visitor IPs transmitted, zero lookups on public routes).
 - **Configure `trustedGeoProvider` to match your hosting stack:** Defaults to `'auto'`. Use `'edge'` on bare servers/VPS/PaaS without a CDN, `'cloudflare' | 'vercel' | 'cloudfront' | 'gcp'` behind a pinned CDN, or `'none'` to disable regional detection.
 - **Pluggable Replay Store (`replayStore`) & Workers Safety:** When `/__23pass/callback` redeems a handoff JWT offline via cached JWKS, replay protection uses a bounded in-memory LRU cache by default and supports a pluggable distributed `replayStore` (e.g. Redis / Cloudflare KV / Durable Objects) for globally-atomic single-use guarantees across fleets.
-- **Live Integration Status & Signed Probes:** `@23pass/node` sends `X-23Pass-SDK: @23pass/node/2.5.0` during `/api/v1/policy` syncs and answers HMAC-SHA256 authenticated `X-23Pass-Probe` challenges on `GET /__23pass/callback` so the 23Pass Dashboard **Status** tab and **Quick Start → Verify Your Integration** can cryptographically verify live deployment health (even in Monitor Mode) while silently ignoring unauthenticated probes.
+- **Live Integration Status & Signed Probes:** `@23pass/node` sends `X-23Pass-SDK: @23pass/node/2.6.0` during `/api/v1/policy` syncs and answers HMAC-SHA256 authenticated `X-23Pass-Probe` challenges on `GET /__23pass/callback` so the 23Pass Dashboard **Status** tab and **Quick Start → Verify Your Integration** can cryptographically verify live deployment health (even in Monitor Mode) while silently ignoring unauthenticated probes.
 - See [SECURITY.md](./SECURITY.md) for responsible disclosure.
 
 ## Documentation & License

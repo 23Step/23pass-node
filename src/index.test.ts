@@ -99,7 +99,7 @@ function makeCfRequest(
   return req as CloudflareIncomingRequest;
 }
 
-describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifier)', () => {
+describe('@23pass/node Route Guard Middleware & Action Guard Verifier', () => {
   it('syncs live policy via ETag, enforces selective routes, redeems ML-DSA-87 callback offline, and revokes on geo jump', async () => {
     const bundle = await generateTestMlDsa87Bundle();
     const authOrigin = 'https://auth.23pass.com.au';
@@ -152,6 +152,7 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
       siteKey,
       secretKey,
       authOrigin,
+      trustedGeoProvider: 'cloudflare',
       fetchImpl: fakeFetch,
     });
 
@@ -216,6 +217,26 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
     }
 
     // 5. Redeem ML-DSA-87 callback handoff offline via cached JWKS -> seals 30-day AES-256-GCM cookie
+    // Helper: trigger a gated browser navigation to obtain the HMAC-signed __Host-23pass_cb_state cookie
+    const obtainCbStateCookie = async (
+      targetGuard: Pass23Guard,
+      gatedUrl: string,
+      extraHeaders: Record<string, string> = {},
+    ): Promise<string> => {
+      const res = await targetGuard.evaluateRequest(
+        new Request(gatedUrl, {
+          headers: { Accept: 'text/html', 'CF-IPCountry': 'US', ...extraHeaders },
+        }),
+      );
+      if (res.action !== 'respond') return '';
+      return (
+        res.response.headers
+          .getSetCookie()
+          .find((c) => c.startsWith('__Host-23pass_cb_state='))
+          ?.split(';')[0] ?? ''
+      );
+    };
+
     const minted = await signTestEdgeJwt(
       {
         userId: 'usr-au-42',
@@ -228,10 +249,33 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
       bundle,
     );
 
-    const cbRes = await guard.evaluateRequest(
+    // Browser callback WITHOUT __Host-23pass_cb_state cookie is rejected 403 (Login CSRF defense)
+    const noStateCb = await guard.evaluateRequest(
       new Request('https://portal.example.com.au/__23pass/callback', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ pass_token: minted.token, next: '/admin/users' }).toString(),
+      }),
+    );
+    expect(noStateCb.action).toBe('respond');
+    if (noStateCb.action === 'respond') {
+      expect(noStateCb.response.status).toBe(403);
+      expect(await noStateCb.response.json()).toMatchObject({ code: 'missing_callback_state' });
+    }
+
+    const validStateCookie = await obtainCbStateCookie(
+      guard,
+      'https://portal.example.com.au/admin/users',
+    );
+    expect(validStateCookie).toContain('__Host-23pass_cb_state=');
+
+    const cbRes = await guard.evaluateRequest(
+      new Request('https://portal.example.com.au/__23pass/callback', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Cookie: validStateCookie,
+        },
         body: new URLSearchParams({ pass_token: minted.token, next: '/admin/users' }).toString(),
       }),
     );
@@ -240,7 +284,10 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
     if (cbRes.action === 'respond') {
       expect(cbRes.response.status).toBe(303);
       expect(cbRes.response.headers.get('Location')).toBe('/admin/users');
-      const setCookie = cbRes.response.headers.get('Set-Cookie') ?? '';
+      const setCookie =
+        cbRes.response.headers
+          .getSetCookie()
+          .find((c) => c.startsWith('__Host-23pass_session=')) ?? '';
       expect(setCookie).toContain('__Host-23pass_session=v2pqc.');
       expect(setCookie).toContain('Max-Age=2592000'); // 30 days
       cookiePair = setCookie.split(';')[0]!;
@@ -250,7 +297,10 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
     const replayCb = await guard.evaluateRequest(
       new Request('https://portal.example.com.au/__23pass/callback', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Cookie: validStateCookie,
+        },
         body: new URLSearchParams({ pass_token: minted.token, next: '/admin/users' }).toString(),
       }),
     );
@@ -794,16 +844,36 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
       },
       bundle,
     );
+    const geoGate = await autoGuard.evaluateRequest(
+      new Request('https://shop.example.com.au/checkout/start', {
+        headers: { 'CF-IPCountry': 'US', Accept: 'text/html' },
+      }),
+    );
+    const geoStateCookie =
+      geoGate.action === 'respond'
+        ? geoGate.response.headers
+            .getSetCookie()
+            .find((c) => c.startsWith('__Host-23pass_cb_state='))
+            ?.split(';')[0] ?? ''
+        : '';
     const cb = await autoGuard.evaluateRequest(
       new Request('https://shop.example.com.au/__23pass/callback', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Cookie: geoStateCookie,
+        },
         body: new URLSearchParams({ pass_token: minted.token, next: '/checkout/start' }).toString(),
       }),
     );
     expect(cb.action).toBe('respond');
     const cookiePair =
-      cb.action === 'respond' ? (cb.response.headers.get('Set-Cookie') ?? '').split(';')[0]! : '';
+      cb.action === 'respond'
+        ? (cb.response.headers
+            .getSetCookie()
+            .find((c) => c.startsWith('__Host-23pass_session=')) ?? ''
+          ).split(';')[0]!
+        : '';
     expect(cookiePair).toContain('__Host-23pass_session=v2pqc.');
 
     const spoofedGeoJump = await autoGuard.evaluateRequest(
@@ -822,20 +892,39 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
     }
 
     // 3. Forged benign X-23Pass-CF-ASN: 1221 cannot mask real VPN X-Client-ASN: 9009
+    //    (evaluated with trusted native Cloudflare request.cf.country='AU'; bare unverified CF-IPCountry: AU in auto mode fails closed as geo_unverified)
     const maskedVpn = await autoGuard.evaluateRequest(
-      new Request('https://shop.example.com.au/checkout/start', {
-        headers: {
-          'CF-IPCountry': 'AU',
-          'X-23Pass-CF-ASN': '1221',
-          'X-Client-ASN': '9009',
-          Accept: 'text/html',
+      makeCfRequest(
+        'https://shop.example.com.au/checkout/start',
+        {
+          headers: {
+            'X-23Pass-CF-ASN': '1221',
+            'X-Client-ASN': '9009',
+            Accept: 'text/html',
+          },
         },
-      }),
+        { country: 'AU' },
+      ),
     );
     expect(maskedVpn.action).toBe('respond');
     if (maskedVpn.action === 'respond') {
       expect(maskedVpn.response.status).toBe(302);
       expect(maskedVpn.response.headers.get('Location')).toContain('reason=au_vpn');
+    }
+
+    // 3b. Bare spoofed CF-IPCountry: AU in auto mode without native request.cf or edge geo fails closed (MED-09)
+    const unverifiedAutoAu = await autoGuard.evaluateRequest(
+      new Request('https://shop.example.com.au/checkout/start', {
+        headers: {
+          'CF-IPCountry': 'AU',
+          Accept: 'text/html',
+        },
+      }),
+    );
+    expect(unverifiedAutoAu.action).toBe('respond');
+    if (unverifiedAutoAu.action === 'respond') {
+      expect(unverifiedAutoAu.response.status).toBe(302);
+      expect(unverifiedAutoAu.response.headers.get('Location')).toContain('reason=geo_unverified');
     }
 
     // 4. Explicit trustedGeoProvider: 'vercel' ignores CF-IPCountry completely
@@ -935,16 +1024,36 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
       },
       bundle,
     );
+    const liteGate = await guard.evaluateRequest(
+      new Request('https://bank.example.com.au/lite/home', {
+        headers: { 'CF-IPCountry': 'AU', Accept: 'text/html' },
+      }),
+    );
+    const liteStateCookie =
+      liteGate.action === 'respond'
+        ? liteGate.response.headers
+            .getSetCookie()
+            .find((c) => c.startsWith('__Host-23pass_cb_state='))
+            ?.split(';')[0] ?? ''
+        : '';
     const liteCb = await guard.evaluateRequest(
       new Request('https://bank.example.com.au/__23pass/callback', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Cookie: liteStateCookie,
+        },
         body: new URLSearchParams({ pass_token: liteBankToken.token, next: '/lite/home' }).toString(),
       }),
     );
     expect(liteCb.action).toBe('respond');
     const liteCookie =
-      liteCb.action === 'respond' ? (liteCb.response.headers.get('Set-Cookie') ?? '').split(';')[0]! : '';
+      liteCb.action === 'respond'
+        ? (liteCb.response.headers
+            .getSetCookie()
+            .find((c) => c.startsWith('__Host-23pass_session=')) ?? ''
+          ).split(';')[0]!
+        : '';
     expect(liteCookie).toContain('__Host-23pass_session=v2pqc.');
 
     const liteOk = await guard.evaluateRequest(
@@ -960,8 +1069,14 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
       }),
     );
     expect(liteDeniedStandard.action).toBe('respond');
+    let strongStateCookie = '';
     if (liteDeniedStandard.action === 'respond') {
       expect(liteDeniedStandard.response.status).toBe(302);
+      strongStateCookie =
+        liteDeniedStandard.response.headers
+          .getSetCookie()
+          .find((c) => c.startsWith('__Host-23pass_cb_state='))
+          ?.split(';')[0] ?? '';
     }
 
     // 2. strong_id_sms_bank satisfies all three tiers
@@ -979,12 +1094,20 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
     const strongCb = await guard.evaluateRequest(
       new Request('https://bank.example.com.au/__23pass/callback', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Cookie: strongStateCookie,
+        },
         body: new URLSearchParams({ pass_token: strongToken.token, next: '/vault/keys' }).toString(),
       }),
     );
     const strongCookie =
-      strongCb.action === 'respond' ? (strongCb.response.headers.get('Set-Cookie') ?? '').split(';')[0]! : '';
+      strongCb.action === 'respond'
+        ? (strongCb.response.headers
+            .getSetCookie()
+            .find((c) => c.startsWith('__Host-23pass_session=')) ?? ''
+          ).split(';')[0]!
+        : '';
 
     const vaultOk = await guard.evaluateRequest(
       new Request('https://bank.example.com.au/vault/keys', {
@@ -1248,7 +1371,7 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
       const body = (await forgedRes.response.json()) as { error?: string };
       expect(body.error).toBe('Missing pass_token');
     }
-    expect(seenSdkHeader).toBe('@23pass/node/2.5.0');
+    expect(seenSdkHeader).toBe('@23pass/node/2.6.0');
 
     // 2. Valid signed probe succeeds with cryptographic proof even in monitor mode
     const validChallenge = await createProbeChallenge(secretKey);
@@ -1263,7 +1386,7 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
       const body = (await probeRes.response.json()) as Record<string, unknown>;
       expect(body.ok).toBe(true);
       expect(body.sdk).toBe('@23pass/node');
-      expect(body.sdk_version).toBe('2.5.0');
+      expect(body.sdk_version).toBe('2.6.0');
       expect(body.site_key).toBe(siteKey);
       expect(body.mode).toBe('monitor');
       expect(body.policy_etag).toBe('"probe-etag-1"');
@@ -1340,11 +1463,24 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
       },
       bundle,
     );
+    const plGate = await guard.evaluateRequest(
+      new Request('https://bank.example.com.au/', {
+        headers: { 'X-23Pass-CF-Country': 'PL', Accept: 'text/html' },
+      }),
+    );
+    const plStateCookie =
+      plGate.action === 'respond'
+        ? plGate.response.headers
+            .getSetCookie()
+            .find((c) => c.startsWith('__Host-23pass_cb_state='))
+            ?.split(';')[0] ?? ''
+        : '';
     const plCb = await guard.evaluateRequest(
       new Request('https://bank.example.com.au/__23pass/callback', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
+          Cookie: plStateCookie,
           'X-23Pass-CF-Country': 'PL',
           'X-23Pass-CF-ASN': '5617',
         },
@@ -1353,7 +1489,12 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
     );
     expect(plCb.action).toBe('respond');
     const plCookie =
-      plCb.action === 'respond' ? (plCb.response.headers.get('Set-Cookie') ?? '').split(';')[0]! : '';
+      plCb.action === 'respond'
+        ? (plCb.response.headers
+            .getSetCookie()
+            .find((c) => c.startsWith('__Host-23pass_session=')) ?? ''
+          ).split(';')[0]!
+        : '';
     expect(plCookie).toContain('__Host-23pass_session=v2pqc.');
 
     // Immediately entering `/` from PL succeeds with verified_cookie (no redirect loop!)
@@ -1418,11 +1559,24 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
       },
       bundle,
     );
+    const vpnGate = await guard.evaluateRequest(
+      new Request('https://bank.example.com.au/', {
+        headers: { 'X-23Pass-CF-Country': 'AU', 'X-23Pass-CF-ASN': '9009', Accept: 'text/html' },
+      }),
+    );
+    const vpnStateCookie =
+      vpnGate.action === 'respond'
+        ? vpnGate.response.headers
+            .getSetCookie()
+            .find((c) => c.startsWith('__Host-23pass_cb_state='))
+            ?.split(';')[0] ?? ''
+        : '';
     const vpnCb = await guard.evaluateRequest(
       new Request('https://bank.example.com.au/__23pass/callback', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
+          Cookie: vpnStateCookie,
           'X-23Pass-CF-Country': 'AU',
           'X-23Pass-CF-ASN': '9009',
         },
@@ -1430,7 +1584,12 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
       }),
     );
     const vpnCookie =
-      vpnCb.action === 'respond' ? (vpnCb.response.headers.get('Set-Cookie') ?? '').split(';')[0]! : '';
+      vpnCb.action === 'respond'
+        ? (vpnCb.response.headers
+            .getSetCookie()
+            .find((c) => c.startsWith('__Host-23pass_session=')) ?? ''
+          ).split(';')[0]!
+        : '';
 
     const vpnAllow = await guard.evaluateRequest(
       new Request('https://bank.example.com.au/', {
@@ -1763,21 +1922,45 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
       bundle,
     );
 
+    const revGate = await guard.evaluateRequest(
+      new Request('https://bank.example.com.au/vault/home', {
+        headers: { 'CF-IPCountry': 'AU', Accept: 'text/html' },
+      }),
+    );
+    const revStateCookie =
+      revGate.action === 'respond'
+        ? revGate.response.headers
+            .getSetCookie()
+            .find((c) => c.startsWith('__Host-23pass_cb_state='))
+            ?.split(';')[0] ?? ''
+        : '';
     const cbA = await guard.evaluateRequest(
       new Request(`https://bank.example.com.au/__23pass/callback?pass_token=${encodeURIComponent(handoffA.token)}&next=/vault/home`, {
-        headers: { 'CF-IPCountry': 'AU' },
+        headers: { 'CF-IPCountry': 'AU', Cookie: revStateCookie },
       }),
     );
     expect(cbA.action).toBe('respond');
-    const cookieA = cbA.action === 'respond' ? cbA.response.headers.get('Set-Cookie')!.split(';')[0]! : '';
+    const cookieA =
+      cbA.action === 'respond'
+        ? (cbA.response.headers
+            .getSetCookie()
+            .find((c) => c.startsWith('__Host-23pass_session=')) ?? ''
+          ).split(';')[0]!
+        : '';
     expect(cookieA).toContain('__Host-23pass_session=v2pqc.');
 
     const cbB = await guard.evaluateRequest(
       new Request(`https://bank.example.com.au/__23pass/callback?pass_token=${encodeURIComponent(handoffB.token)}&next=/vault/home`, {
-        headers: { 'CF-IPCountry': 'AU' },
+        headers: { 'CF-IPCountry': 'AU', Cookie: revStateCookie },
       }),
     );
-    const cookieB = cbB.action === 'respond' ? cbB.response.headers.get('Set-Cookie')!.split(';')[0]! : '';
+    const cookieB =
+      cbB.action === 'respond'
+        ? (cbB.response.headers
+            .getSetCookie()
+            .find((c) => c.startsWith('__Host-23pass_session=')) ?? ''
+          ).split(';')[0]!
+        : '';
 
     // Before clear: userA cookie works
     const allowedBefore = await guard.evaluateRequest(
@@ -1840,7 +2023,7 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
     // 4. Stale pre-revocation pass_token posted to /__23pass/callback is rejected (403 session_revoked)
     const staleCb = await guard.evaluateRequest(
       new Request(`https://bank.example.com.au/__23pass/callback?pass_token=${encodeURIComponent(handoffAStale.token)}&next=/vault/home`, {
-        headers: { 'CF-IPCountry': 'AU' },
+        headers: { 'CF-IPCountry': 'AU', Cookie: revStateCookie },
       }),
     );
     expect(staleCb.action).toBe('respond');
@@ -1915,7 +2098,13 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
     const mintCookieFor = async (
       guard: Pass23Guard,
       hostname: string,
-      opts: { userId: string; lane: SdkVerificationLane; strength: KycStrength; scopes: string[] },
+      opts: {
+        userId: string;
+        lane: SdkVerificationLane;
+        strength: KycStrength;
+        scopes: string[];
+        gatedPath?: string;
+      },
     ) => {
       const handoff = await signTestEdgeJwt(
         {
@@ -1930,14 +2119,31 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
         },
         bundle,
       );
+      const gateForMint = await guard.evaluateRequest(
+        new Request(`https://${hostname}${opts.gatedPath ?? '/wines'}`, {
+          headers: { 'CF-IPCountry': 'US', Accept: 'text/html' },
+        }),
+      );
+      const mintStateCookie =
+        gateForMint.action === 'respond'
+          ? gateForMint.response.headers
+              .getSetCookie()
+              .find((c) => c.startsWith('__Host-23pass_cb_state='))
+              ?.split(';')[0] ?? ''
+          : '';
       const cb = await guard.evaluateRequest(
         new Request(
           `https://${hostname}/__23pass/callback?pass_token=${encodeURIComponent(handoff.token)}&next=/`,
-          { headers: { 'CF-IPCountry': 'AU' } },
+          { headers: { 'CF-IPCountry': 'AU', Cookie: mintStateCookie } },
         ),
       );
       expect(cb.action).toBe('respond');
-      return cb.action === 'respond' ? cb.response.headers.get('Set-Cookie')!.split(';')[0]! : '';
+      return cb.action === 'respond'
+        ? (cb.response.headers
+            .getSetCookie()
+            .find((c) => c.startsWith('__Host-23pass_session=')) ?? ''
+          ).split(';')[0]!
+        : '';
     };
 
     const liteCookie = await mintCookieFor(wholeSiteGuard, 'cellars.example.com.au', {
@@ -1989,6 +2195,7 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
       siteKey: 'pk_live_age_routes',
       secretKey: 'sk_live_age_routes_123456',
       authOrigin,
+      trustedGeoProvider: 'cloudflare',
       localOnly: true,
       fallbackPolicy: {
         hostname: 'club.example.com.au',
@@ -2011,12 +2218,14 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
       lane: 'default_id_sms',
       strength: 'standard',
       scopes: ['au_human', 'age:16+', 'age:18+'],
+      gatedPath: '/shop/items',
     });
     const club25Cookie = await mintCookieFor(selectiveGuard, 'club.example.com.au', {
       userId: 'usr-club-25',
       lane: 'default_id_sms',
       strength: 'standard',
       scopes: ['au_human', 'age:16+', 'age:18+', 'age:21+', 'age:25+'],
+      gatedPath: '/shop/items',
     });
 
     // /shop/* inherits site 18+ -> 18+ cookie allowed
@@ -2181,11 +2390,24 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
         },
         bundle,
       );
+      const hwkGate = await guard.evaluateRequest(
+        new Request('https://treasury.example.com.au/wire/pay', {
+          headers: { 'CF-IPCountry': 'AU', Accept: 'text/html' },
+        }),
+      );
+      const hwkStateCookie =
+        hwkGate.action === 'respond'
+          ? hwkGate.response.headers
+              .getSetCookie()
+              .find((c) => c.startsWith('__Host-23pass_cb_state='))
+              ?.split(';')[0] ?? ''
+          : '';
       const cbRes = await guard.evaluateRequest(
         new Request('https://treasury.example.com.au/__23pass/callback', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/x-www-form-urlencoded',
+            Cookie: hwkStateCookie,
             'CF-IPCountry': 'AU',
           },
           body: new URLSearchParams({ pass_token: token, next: '/wire/pay' }).toString(),
@@ -2193,7 +2415,10 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
       );
       expect(cbRes.action).toBe('respond');
       if (cbRes.action !== 'respond') throw new Error('expected callback response');
-      const setCookie = cbRes.response.headers.get('Set-Cookie')!;
+      const setCookie =
+        cbRes.response.headers
+          .getSetCookie()
+          .find((c) => c.startsWith('__Host-23pass_session=')) ?? '';
       return setCookie.split(';')[0]!;
     };
 
@@ -2571,17 +2796,32 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
 
     // 1. Policy session_ttl_days = 0 -> non-persistent cookie (no Max-Age) with default 900s (15 min) exp
     const defaultZeroGuard = makeGuard({ policyTtl: 0 });
+    const zeroGate = await defaultZeroGuard.evaluateRequest(
+      new Request('https://transfers.example.com.au/transfers/new', {
+        headers: { 'CF-IPCountry': 'AU', Accept: 'text/html' },
+      }),
+    );
+    const zeroStateCookie =
+      zeroGate.action === 'respond'
+        ? zeroGate.response.headers
+            .getSetCookie()
+            .find((c) => c.startsWith('__Host-23pass_cb_state='))
+            ?.split(';')[0] ?? ''
+        : '';
     const beforeDefaultSec = Math.floor(Date.now() / 1000);
     const cbDefault = await defaultZeroGuard.evaluateRequest(
       new Request(
         `https://transfers.example.com.au/__23pass/callback?pass_token=${encodeURIComponent(handoff.token)}&next=/transfers/new`,
-        { headers: { 'CF-IPCountry': 'AU' } },
+        { headers: { 'CF-IPCountry': 'AU', Cookie: zeroStateCookie } },
       ),
     );
     expect(cbDefault.action).toBe('respond');
     if (cbDefault.action === 'respond') {
       expect(cbDefault.response.status).toBe(302);
-      const setCookie = cbDefault.response.headers.get('Set-Cookie') ?? '';
+      const setCookie =
+        cbDefault.response.headers
+          .getSetCookie()
+          .find((c) => c.startsWith('__Host-23pass_session=')) ?? '';
       expect(setCookie).toContain('__Host-23pass_session=v2pqc.');
       expect(setCookie).not.toContain('Max-Age=');
       expect(setCookie).toContain('HttpOnly');
@@ -2772,13 +3012,17 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
     );
     expect(devHdrRes.action).toBe('respond');
 
-    // 3. resolveTrustedClientIp ignores CF-Connecting-IP when non-cloudflare & !hasNativeCf
+    // 3. resolveTrustedClientIp fails closed on unpinned origin without peerIp unless explicitly opted in,
+    //    and ignores CF-Connecting-IP when non-cloudflare & !hasNativeCf (using rightmost XFF behind private proxy or explicit opt-in)
     const nonCfHeaders = new Headers({
       'CF-Connecting-IP': '1.128.0.1',
       'X-Forwarded-For': '1.128.0.1, 8.8.8.8',
     });
-    const resolvedIp = resolveTrustedClientIp(nonCfHeaders, undefined, 'auto', false);
-    expect(resolvedIp?.normalizedIp).toBe('8.8.8.8');
+    expect(resolveTrustedClientIp(nonCfHeaders, undefined, 'auto', false)).toBeNull();
+    const resolvedIpOptIn = resolveTrustedClientIp(nonCfHeaders, undefined, 'auto', false, true);
+    expect(resolvedIpOptIn?.normalizedIp).toBe('8.8.8.8');
+    const resolvedIpBehindProxy = resolveTrustedClientIp(nonCfHeaders, '10.0.0.5', 'auto', false);
+    expect(resolvedIpBehindProxy?.normalizedIp).toBe('8.8.8.8');
 
     // 4. token_use === 'callback' cannot be used directly on Authorization: Bearer / X-23Pass-Token
     const cbOnlyJwt = await signTestEdgeJwt(
@@ -3206,5 +3450,958 @@ describe('@23pass/node Site Guard (Route Guard Middleware & Action Guard Verifie
       const body = (await spoofedAutoAu.response.json()) as { verify_url?: string };
       expect(body.verify_url).toContain('reason=geo_unverified');
     }
+  });
+
+  it('syncs Dashboard fail_open in verifyPass23Token (on in Monitor onboarding -> off on Enforce) without bypassing live rejections', async () => {
+    const secretKey = 'sk_live_action_fail_open_sync_test_001';
+    const authOrigin = 'https://auth.example.test';
+    let receivedEmptyToken = false;
+
+    // 1. Monitor onboarding: empty token is forwarded to /api/v1/verify and server returns monitor_pass + fail_open: true
+    const monitorRes = await verifyPass23Token({
+      token: '',
+      secretKey,
+      authOrigin,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { token?: string };
+        receivedEmptyToken = body.token === '';
+        return Response.json({
+          valid: true,
+          code: 'monitor_missing_token',
+          kyc_lane: 'monitor_pass',
+          kyc_verified: false,
+          fail_open: true,
+        });
+      },
+    });
+    expect(receivedEmptyToken).toBe(true);
+    expect(monitorRes.valid).toBe(true);
+    expect(monitorRes.kyc_lane).toBe('monitor_pass');
+    expect(monitorRes.fail_open).toBe(true);
+
+    // 2. Subsequent network outage inherits cached Dashboard fail_open: true (zero code changes)
+    const outageFailOpen = await verifyPass23Token({
+      token: '',
+      secretKey,
+      authOrigin,
+      fetchImpl: async () => {
+        throw new Error('ECONNRESET');
+      },
+    });
+    expect(outageFailOpen.valid).toBe(true);
+    expect(outageFailOpen.fail_open).toBe(true);
+    expect(outageFailOpen.code).toBe('fail_open_network_error');
+
+    // 3. HTTP 503 outage also fails open while Dashboard fail_open is true
+    const upstream503FailOpen = await verifyPass23Token({
+      token: 'some-token-12345',
+      secretKey,
+      authOrigin,
+      fetchImpl: async () => new Response('Service Unavailable', { status: 503 }),
+    });
+    expect(upstream503FailOpen.valid).toBe(true);
+    expect(upstream503FailOpen.fail_open).toBe(true);
+    expect(upstream503FailOpen.code).toBe('fail_open_upstream_error');
+
+    // 4. Even while fail_open is true, explicit token rejections when 23Pass IS reachable are NEVER bypassed
+    const liveReject = await verifyPass23Token({
+      token: '',
+      secretKey,
+      authOrigin,
+      failOpen: true,
+      fetchImpl: async () =>
+        Response.json(
+          { valid: false, code: 'missing_token', error: 'Missing 23pass_token.', fail_open: true },
+          { status: 400 },
+        ),
+    });
+    expect(liveReject.valid).toBe(false);
+    expect(liveReject.code).toBe('missing_token');
+
+    // 5. After clicking Enforce in Dashboard, /api/v1/verify returns fail_open: false -> next outage fails closed automatically!
+    const enforceSync = await verifyPass23Token({
+      token: 'valid-enforced-tok-1234',
+      secretKey,
+      authOrigin,
+      fetchImpl: async () =>
+        Response.json({
+          valid: true,
+          kyc_lane: 'default_id_sms',
+          kyc_verified: true,
+          fail_open: false,
+        }),
+    });
+    expect(enforceSync.valid).toBe(true);
+    expect(enforceSync.fail_open).toBe(false);
+
+    const postEnforceOutage = await verifyPass23Token({
+      token: 'valid-enforced-tok-1234',
+      secretKey,
+      authOrigin,
+      fetchImpl: async () => {
+        throw new Error('ETIMEDOUT');
+      },
+    });
+    expect(postEnforceOutage.valid).toBe(false);
+    expect(postEnforceOutage.code).toBe('network_error');
+  });
+
+  it('closes Login CSRF in Express urlencoded callbacks and tightens JSON callback Sec-Fetch-Site/Origin verification (MED-07)', async () => {
+    const bundle = await generateTestMlDsa87Bundle();
+    const authOrigin = 'https://auth.23pass.com';
+    const secretKey = 'sk_live_med07_csrf_secret_0123456789';
+
+    const makeMint = async (userId: string) =>
+      signTestEdgeJwt(
+        {
+          userId,
+          tenantHostname: 'app.example.com.au',
+          kycLane: 'default_id_sms',
+          kycStrength: 'standard',
+          country: 'AU',
+          issuer: authOrigin,
+          tokenUse: 'callback',
+        },
+        bundle,
+      );
+
+    const expressMw = createExpressMiddleware({
+      siteKey: 'pk_live_med07_exp',
+      secretKey,
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      localOnly: true,
+      fallbackPolicy: {
+        hostname: 'app.example.com.au',
+        mode: 'enforce',
+        route_strategy: 'protect_listed',
+        protected_routes: [{ pattern: '/admin/*', methods: [], gate_policy: 'all_traffic' }],
+        jwks: bundle.jwks,
+      },
+    });
+
+    // 1. Express pre-parsed urlencoded form POST WITHOUT callback state cookie MUST NOT be converted to JSON -> 403!
+    const formTok = await makeMint('usr-csrf-form');
+    let formBody = '';
+    const formRes = {
+      statusCode: 200,
+      setHeader() {},
+      end(b?: string) {
+        formBody = b ?? '';
+      },
+    };
+    await expressMw(
+      {
+        method: 'POST',
+        originalUrl: '/__23pass/callback',
+        protocol: 'https',
+        headers: {
+          host: 'app.example.com.au',
+          'content-type': 'application/x-www-form-urlencoded',
+          'sec-fetch-site': 'cross-site',
+          'cf-ipcountry': 'AU',
+        },
+        body: { pass_token: formTok.token, next: '/admin/panel' },
+      },
+      formRes,
+      () => {},
+    );
+    expect(formRes.statusCode).toBe(403);
+    expect(JSON.parse(formBody)).toMatchObject({ code: 'missing_callback_state' });
+
+    // 2. Express JSON POST with Sec-Fetch-Site: same-origin still works
+    const jsonSameOriginTok = await makeMint('usr-json-so');
+    const jsonResHeaders: Record<string, string | string[]> = {};
+    const jsonRes = {
+      statusCode: 200,
+      setHeader(name: string, value: string | string[]) {
+        jsonResHeaders[name.toLowerCase()] = value;
+      },
+      end() {},
+    };
+    await expressMw(
+      {
+        method: 'POST',
+        originalUrl: '/__23pass/callback',
+        protocol: 'https',
+        headers: {
+          host: 'app.example.com.au',
+          'content-type': 'application/json',
+          'sec-fetch-site': 'same-origin',
+          'cf-ipcountry': 'AU',
+        },
+        body: { pass_token: jsonSameOriginTok.token, next: '/admin/panel' },
+      },
+      jsonRes,
+      () => {},
+    );
+    expect(jsonRes.statusCode).toBe(303);
+
+    const guard = new Pass23Guard({
+      siteKey: 'pk_live_med07_guard',
+      secretKey,
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      localOnly: true,
+      fallbackPolicy: {
+        hostname: 'app.example.com.au',
+        mode: 'enforce',
+        route_strategy: 'protect_listed',
+        protected_routes: [{ pattern: '/admin/*', methods: [], gate_policy: 'all_traffic' }],
+        jwks: bundle.jwks,
+      },
+    });
+
+    // 3. Sibling subdomain (`Sec-Fetch-Site: same-site`) JSON POST without cb_state -> 403!
+    const sameSiteTok = await makeMint('usr-same-site');
+    const sameSiteRes = await guard.evaluateRequest(
+      new Request('https://app.example.com.au/__23pass/callback', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Sec-Fetch-Site': 'same-site',
+          Origin: 'https://evil.app.example.com.au',
+          'CF-IPCountry': 'AU',
+        },
+        body: JSON.stringify({ pass_token: sameSiteTok.token, next: '/admin/panel' }),
+      }),
+    );
+    expect(sameSiteRes.action).toBe('respond');
+    if (sameSiteRes.action === 'respond') {
+      expect(sameSiteRes.response.status).toBe(403);
+      expect(await sameSiteRes.response.json()).toMatchObject({ code: 'missing_callback_state' });
+    }
+
+    // 4. JSON POST missing BOTH Sec-Fetch-Site and Origin without cb_state -> 403!
+    const bareJsonTok = await makeMint('usr-bare-json');
+    const bareJsonRes = await guard.evaluateRequest(
+      new Request('https://app.example.com.au/__23pass/callback', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'CF-IPCountry': 'AU',
+        },
+        body: JSON.stringify({ pass_token: bareJsonTok.token, next: '/admin/panel' }),
+      }),
+    );
+    expect(bareJsonRes.action).toBe('respond');
+    if (bareJsonRes.action === 'respond') {
+      expect(bareJsonRes.response.status).toBe(403);
+      expect(await bareJsonRes.response.json()).toMatchObject({ code: 'missing_callback_state' });
+    }
+
+    // 5. Legacy browser JSON POST (absent Sec-Fetch-Site, exact canonical Origin) -> 303!
+    const originOkTok = await makeMint('usr-origin-ok');
+    const originOkRes = await guard.evaluateRequest(
+      new Request('https://app.example.com.au/__23pass/callback', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://app.example.com.au',
+          'CF-IPCountry': 'AU',
+        },
+        body: JSON.stringify({ pass_token: originOkTok.token, next: '/admin/panel' }),
+      }),
+    );
+    expect(originOkRes.action).toBe('respond');
+    if (originOkRes.action === 'respond') {
+      expect(originOkRes.response.status).toBe(303);
+    }
+  });
+
+  it('matches matrix-param & encoded dot-segment uncollapsed paths on protect_listed with strictest-wins merge (MED-08)', async () => {
+    const { normalizeUncollapsedPathname } = await import('./route-matcher.js');
+    expect(normalizeUncollapsedPathname('/admin/..;x/users/')).toBe('/admin/..;x/users');
+    expect(normalizeUncollapsedPathname('/api//users/%2e%2e/profile/')).toBe('/api/users/%2e%2e/profile');
+
+    const guard = new Pass23Guard({
+      siteKey: 'pk_live_med08',
+      secretKey: 'sk_live_med08_secret_0123456789',
+      authOrigin: 'https://auth.23pass.com',
+      trustedGeoProvider: 'cloudflare',
+      localOnly: true,
+      fallbackPolicy: {
+        hostname: 'app.example.com.au',
+        mode: 'enforce',
+        route_strategy: 'protect_listed',
+        gate_policy: 'foreign_only',
+        min_identity_strength: 'standard',
+        protected_routes: [
+          { pattern: '/public/*', methods: [], gate_policy: 'foreign_only', min_identity_strength: 'lite', unauth_action: 'redirect' },
+          { pattern: '/admin/*', methods: [], gate_policy: 'all_traffic', min_identity_strength: 'strong', unauth_action: 'block_403' },
+          { pattern: '/api/users/*', methods: [], gate_policy: 'all_traffic', min_identity_strength: 'standard', unauth_action: 'json_401' },
+        ],
+        bypass_paths: ['/public/*'],
+      },
+    });
+
+    // Matrix param `..;x` and encoded `%2e%2e` must STILL match protected prefixes!
+    for (const tricky of [
+      '/admin/..;x/users',
+      '/%61dmin/..;x/users',
+      '/admin;v=1/..;x/users',
+    ]) {
+      const res = await guard.evaluateRequest(
+        new Request(`https://app.example.com.au${tricky}`, {
+          headers: { 'CF-IPCountry': 'AU', Accept: 'application/json' },
+        }),
+      );
+      expect(res.action).toBe('respond');
+      if (res.action === 'respond') {
+        expect(res.response.status).toBe(403);
+      }
+    }
+
+    // Double-encoded %252e%252e survives WHATWG Request URL parsing and must still match /api/users/*
+    const doubleEncodedDotRes = await guard.evaluateRequest(
+      new Request('https://app.example.com.au/api/users/%252e%252e/profile', {
+        headers: { 'CF-IPCountry': 'AU', Accept: 'application/json' },
+      }),
+    );
+    expect(doubleEncodedDotRes.action).toBe('respond');
+    if (doubleEncodedDotRes.action === 'respond') {
+      expect(doubleEncodedDotRes.response.status).toBe(401);
+    }
+
+    // Single-encoded %2e%2e forwarded via rawPathname (e.g. Express req.originalUrl / reverse proxy)
+    // must ALSO match /api/users/* even though WHATWG `new Request()` collapses `%2e%2e`
+    const rawEncodedDotRes = await guard.evaluateRequest(
+      new Request('https://app.example.com.au/api/users/%2e%2e/profile', {
+        headers: { 'CF-IPCountry': 'AU', Accept: 'application/json' },
+      }),
+      { rawPathname: '/api/users/%2e%2e/profile' },
+    );
+    expect(rawEncodedDotRes.action).toBe('respond');
+    if (rawEncodedDotRes.action === 'respond') {
+      expect(rawEncodedDotRes.response.status).toBe(401);
+    }
+
+    // Express middleware passes req.originalUrl path as rawPathname so `/api/users/%2e%2e/profile` is caught!
+    const expressMed08 = createExpressMiddleware({
+      siteKey: 'pk_live_med08_exp',
+      secretKey: 'sk_live_med08_secret_0123456789',
+      authOrigin: 'https://auth.23pass.com',
+      trustedGeoProvider: 'cloudflare',
+      localOnly: true,
+      fallbackPolicy: {
+        hostname: 'app.example.com.au',
+        mode: 'enforce',
+        route_strategy: 'protect_listed',
+        protected_routes: [
+          { pattern: '/api/users/*', methods: [], gate_policy: 'all_traffic', unauth_action: 'json_401' },
+        ],
+      },
+    });
+    const expDotRes = { statusCode: 200, setHeader() {}, end() {} };
+    let expDotNext = false;
+    await expressMed08(
+      {
+        method: 'GET',
+        originalUrl: '/api/users/%2e%2e/profile',
+        protocol: 'https',
+        headers: { host: 'app.example.com.au', 'cf-ipcountry': 'AU', accept: 'application/json' },
+      },
+      expDotRes,
+      () => {
+        expDotNext = true;
+      },
+    );
+    expect(expDotNext).toBe(false);
+    expect(expDotRes.statusCode).toBe(401);
+
+    // Overlapping match across canonical (`/admin/panel`) and uncollapsed (`/public/../admin/panel`):
+    // strictest-wins merges /admin/* (all_traffic + block_403) over /public/* (foreign_only + redirect)
+    const overlapRes = await guard.evaluateRequest(
+      new Request('https://app.example.com.au/public/../admin/panel', {
+        headers: { 'CF-IPCountry': 'AU', Accept: 'text/html' },
+      }),
+      { rawPathname: '/public/../admin/panel' },
+    );
+    expect(overlapRes.action).toBe('respond');
+    if (overlapRes.action === 'respond') {
+      expect(overlapRes.response.status).toBe(403);
+    }
+  });
+
+  it('refuses spoofed CDN geo headers in auto mode when edge geo is disabled/unavailable or under failOpen: true (MED-09)', async () => {
+    const authOrigin = 'https://auth.23pass.com';
+    const basePolicy = {
+      version: 1,
+      site_key: 'pk_live_med09',
+      hostname: 'shop.example.com.au',
+      display_name: 'Shop',
+      status: 'active' as const,
+      mode: 'enforce' as const,
+      route_strategy: 'protect_listed' as const,
+      protected_routes: [
+        { pattern: '/checkout/*', methods: [], gate_policy: 'foreign_only' as const, unauth_action: 'json_401' as const },
+      ],
+      gate_policy: 'foreign_only' as const,
+      min_identity_strength: 'standard' as const,
+      session_ttl_days: 30,
+      block_au_vpns: true,
+      allow_verified_bots: false,
+      fail_open: true,
+      allowed_bot_categories: [],
+      bypass_paths: [],
+      ip_allowlist: [],
+      auth_origin: authOrigin,
+      jwks: { keys: [] },
+      au_vpn_asns: [9009],
+      geo_token: 'g1.eyJzayI6InBrX2xpdmVfbWVkMDkifQ.sig0123456789abcdef',
+      updated_at: new Date().toISOString(),
+    };
+
+    // 1. geoLookup: false in auto mode -> spoofed CF-IPCountry: AU MUST NOT grant domestic_fastpath
+    const noGeoGuard = new Pass23Guard({
+      siteKey: 'pk_live_med09',
+      secretKey: 'sk_live_med09_secret_0123456789',
+      authOrigin,
+      trustedGeoProvider: 'auto',
+      geoLookup: false,
+      localOnly: true,
+      fallbackPolicy: basePolicy,
+    });
+    const noGeoRes = await noGeoGuard.evaluateRequest(
+      new Request('https://shop.example.com.au/checkout/start', {
+        headers: { 'CF-IPCountry': 'AU', Accept: 'application/json' },
+      }),
+    );
+    expect(noGeoRes.action).toBe('respond');
+    if (noGeoRes.action === 'respond') {
+      expect(noGeoRes.response.status).toBe(401);
+      expect(((await noGeoRes.response.json()) as { verify_url?: string }).verify_url).toContain(
+        'reason=geo_unverified',
+      );
+    }
+
+    // 2. failOpen: true + /api/v1/geo 503 outage in auto mode -> spoofed CF-IPCountry: AU MUST NOT forge domestic_fastpath
+    const failOpenGuard = new Pass23Guard({
+      siteKey: 'pk_live_med09',
+      secretKey: 'sk_live_med09_secret_0123456789',
+      authOrigin,
+      trustedGeoProvider: 'auto',
+      failOpen: true,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/api/v1/policy')) return Response.json(basePolicy, { status: 200 });
+        if (url.endsWith('/api/v1/geo')) return new Response('down', { status: 503 });
+        return new Response('not found', { status: 404 });
+      },
+    });
+    const outageRes = await failOpenGuard.evaluateRequest(
+      new Request('https://shop.example.com.au/checkout/start', {
+        headers: { 'CF-IPCountry': 'AU', Accept: 'application/json' },
+      }),
+      { peerIp: '1.128.42.19' },
+    );
+    expect(outageRes.action).toBe('respond');
+    if (outageRes.action === 'respond') {
+      expect(outageRes.response.status).toBe(401);
+      expect(((await outageRes.response.json()) as { verify_url?: string }).verify_url).toContain(
+        'reason=geo_unverified',
+      );
+    }
+  });
+
+  it('enforces options.expectedTokenUse in @23pass/node unsealEdgeSessionToken & verifyEdgeJwt (INFO-05) and includes security flags in cached guard keys (INFO-03)', async () => {
+    const { verifyEdgeJwt } = await import('./crypto.js');
+    const bundle = await generateTestMlDsa87Bundle();
+    const authOrigin = 'https://auth.23pass.com';
+    const secret = 'sk_live_info05_token_use_secret_0123456789';
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const sealed = await sealEdgeSessionToken(
+      {
+        iss: authOrigin,
+        sub: 'usr-info05',
+        aud: 'app.example.com.au',
+        iat: nowSec,
+        exp: nowSec + 3600,
+        jti: 'jti-info05',
+        kyc_verified: true,
+        kyc_lane: 'default_id_sms',
+        kyc_strength: 'standard',
+        country: 'AU',
+      },
+      secret,
+    );
+    expect(
+      (
+        await unsealEdgeSessionToken(sealed, secret, {
+          expectedIssuer: authOrigin,
+          expectedAudience: 'app.example.com.au',
+          expectedTokenUse: 'session',
+        })
+      ).valid,
+    ).toBe(true);
+
+    const badSessionUse = await unsealEdgeSessionToken(sealed, secret, {
+      expectedIssuer: authOrigin,
+      expectedAudience: 'app.example.com.au',
+      expectedTokenUse: 'callback',
+    });
+    expect(badSessionUse.valid).toBe(false);
+    if (!badSessionUse.valid) expect(badSessionUse.code).toBe('invalid_claims');
+
+    const cbJwt = await signTestEdgeJwt(
+      {
+        userId: 'usr-info05-jwt',
+        tenantHostname: 'app.example.com.au',
+        kycLane: 'default_id_sms',
+        country: 'AU',
+        issuer: authOrigin,
+        tokenUse: 'callback',
+      },
+      bundle,
+    );
+    const badJwtUse = await verifyEdgeJwt(cbJwt.token, bundle.jwks, {
+      expectedIssuer: authOrigin,
+      expectedAudience: 'app.example.com.au',
+      expectedTokenUse: 'session',
+    });
+    expect(badJwtUse.valid).toBe(false);
+    if (!badJwtUse.valid) expect(badJwtUse.code).toBe('invalid_claims');
+
+    // INFO-03: getOrCreateCachedGuard distinguishes requireCallbackState & trustForwardedHeadersWithoutPeerIp
+    const sharedFallback = {
+      hostname: 'app.example.com.au',
+      mode: 'enforce' as const,
+      route_strategy: 'protect_listed' as const,
+      protected_routes: [{ pattern: '/admin/*', methods: [], gate_policy: 'all_traffic' as const }],
+      jwks: bundle.jwks,
+    };
+    const honoFactory = createHonoMiddleware<{ requireCbState: boolean }>((c) => ({
+      siteKey: 'pk_live_cache_key',
+      secretKey: secret,
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      localOnly: true,
+      requireCallbackState: c.env.requireCbState,
+      fallbackPolicy: sharedFallback,
+    }));
+
+    const tok1 = await signTestEdgeJwt(
+      {
+        userId: 'usr-cache-1',
+        tenantHostname: 'app.example.com.au',
+        kycLane: 'default_id_sms',
+        country: 'AU',
+        issuer: authOrigin,
+        tokenUse: 'callback',
+      },
+      bundle,
+    );
+    const tok2 = await signTestEdgeJwt(
+      {
+        userId: 'usr-cache-2',
+        tenantHostname: 'app.example.com.au',
+        kycLane: 'default_id_sms',
+        country: 'AU',
+        issuer: authOrigin,
+        tokenUse: 'callback',
+      },
+      bundle,
+    );
+
+    const strictRes = await honoFactory(
+      {
+        env: { requireCbState: true },
+        req: {
+          raw: new Request('https://app.example.com.au/__23pass/callback', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'CF-IPCountry': 'AU' },
+            body: new URLSearchParams({ pass_token: tok1.token, next: '/admin' }).toString(),
+          }),
+        },
+        set() {},
+      },
+      async () => {},
+    );
+    expect(strictRes?.status).toBe(403);
+
+    const relaxedRes = await honoFactory(
+      {
+        env: { requireCbState: false },
+        req: {
+          raw: new Request('https://app.example.com.au/__23pass/callback', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'CF-IPCountry': 'AU' },
+            body: new URLSearchParams({ pass_token: tok2.token, next: '/admin' }).toString(),
+          }),
+        },
+        set() {},
+      },
+      async () => {},
+    );
+    expect(relaxedRes?.status).toBe(303);
+  });
+
+  it('batches Route Guard metrics to POST /api/v1/metrics using matched route_pattern only, honors reportMetrics: false, and stays fail-silent', async () => {
+    const authOrigin = 'https://auth.23pass.com';
+    const { jwks } = await generateTestMlDsa87Bundle();
+    const policy: SdkPolicySnapshot = {
+      version: 1,
+      site_key: 'pk_live_metrics',
+      hostname: 'shop.example.com.au',
+      display_name: 'Shop Metrics',
+      status: 'active',
+      mode: 'enforce',
+      route_strategy: 'protect_listed',
+      protected_routes: [
+        { pattern: '/checkout/*', methods: ['GET'], unauth_action: 'redirect' },
+        { pattern: '/api/orders/*', methods: ['POST'], unauth_action: 'json_401' },
+      ],
+      gate_policy: 'foreign_only',
+      min_identity_strength: 'standard',
+      session_ttl_days: 30,
+      block_au_vpns: true,
+      allow_verified_bots: false,
+      fail_open: false,
+      allowed_bot_categories: [],
+      bypass_paths: [],
+      ip_allowlist: [],
+      auth_origin: authOrigin,
+      jwks,
+      au_vpn_asns: [212238],
+      updated_at: new Date().toISOString(),
+    };
+
+    const postedBatches: Array<{ auth: string | null; body: any }> = [];
+    const guard = new Pass23Guard({
+      siteKey: 'pk_live_metrics',
+      secretKey: 'sk_live_metrics_secret',
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      fallbackPolicy: policy,
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith('/api/v1/policy')) {
+          return Response.json(policy, { status: 200 });
+        }
+        if (url.endsWith('/api/v1/metrics')) {
+          const headers = new Headers(init?.headers);
+          postedBatches.push({
+            auth: headers.get('Authorization'),
+            body: JSON.parse(String(init?.body ?? '{}')),
+          });
+          return Response.json({ ok: true, routes_ingested: 1, geos_ingested: 1 }, { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+
+    // 1. Foreign browser visit with PII in URL path & query -> must only record '/checkout/*'
+    const blockRes = await guard.evaluateRequest(
+      new Request('https://shop.example.com.au/checkout/alice@example.com?card=4242', {
+        method: 'GET',
+        headers: { 'CF-IPCountry': 'US', Accept: 'text/html' },
+      }),
+    );
+    expect(blockRes.action).toBe('respond');
+    expect(blockRes.action === 'respond' && blockRes.response.status).toBe(302);
+
+    // 2. Clean AU residential visitor -> domestic_fastpath
+    const auRes = await guard.evaluateRequest(
+      new Request('https://shop.example.com.au/checkout/cart', {
+        method: 'GET',
+        headers: { 'CF-IPCountry': 'AU', Accept: 'text/html' },
+      }),
+    );
+    expect(auRes.action).toBe('allow');
+
+    // 3. Unmatched public page -> must NOT be recorded
+    const pubRes = await guard.evaluateRequest(
+      new Request('https://shop.example.com.au/about', {
+        method: 'GET',
+        headers: { 'CF-IPCountry': 'US', Accept: 'text/html' },
+      }),
+    );
+    expect(pubRes.action).toBe('allow');
+
+    await guard.flushMetrics();
+    expect(postedBatches).toHaveLength(1);
+    expect(postedBatches[0]!.auth).toBe('Bearer sk_live_metrics_secret');
+    const serialized = JSON.stringify(postedBatches[0]!.body);
+    expect(serialized).not.toContain('alice@example.com');
+    expect(serialized).not.toContain('4242');
+    expect(postedBatches[0]!.body.routes).toHaveLength(1);
+    expect(postedBatches[0]!.body.routes[0]).toMatchObject({
+      route_pattern: '/checkout/*',
+      total_requests: 2,
+      visitors_count: 2,
+      blocks_total: 1,
+      blocks_redirect: 1,
+      domestic_fastpath: 1,
+      reason_foreign: 1,
+    });
+    expect(postedBatches[0]!.body.geos).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ country: 'US', blocks_total: 1, visitors_count: 1 }),
+        expect.objectContaining({ country: 'AU', domestic_fastpath: 1, visitors_count: 1 }),
+      ]),
+    );
+
+    // 4. Opt-out `reportMetrics: false` sends zero metrics
+    let optOutMetricsCalls = 0;
+    const quietGuard = new Pass23Guard({
+      siteKey: 'pk_live_metrics',
+      secretKey: 'sk_live_metrics_secret',
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      reportMetrics: false,
+      fallbackPolicy: policy,
+      fetchImpl: async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith('/api/v1/policy')) return Response.json(policy, { status: 200 });
+        if (url.endsWith('/api/v1/metrics')) optOutMetricsCalls += 1;
+        return new Response('ok', { status: 200 });
+      },
+    });
+    await quietGuard.evaluateRequest(
+      new Request('https://shop.example.com.au/checkout/item', {
+        method: 'GET',
+        headers: { 'CF-IPCountry': 'US', Accept: 'text/html' },
+      }),
+    );
+    await quietGuard.flushMetrics();
+    expect(optOutMetricsCalls).toBe(0);
+
+    // 5. Fail-silent on network outage during flushMetrics()
+    const failingGuard = new Pass23Guard({
+      siteKey: 'pk_live_metrics',
+      secretKey: 'sk_live_metrics_secret',
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      fallbackPolicy: policy,
+      fetchImpl: async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith('/api/v1/policy')) return Response.json(policy, { status: 200 });
+        throw new Error('simulated network outage');
+      },
+    });
+    const out = await failingGuard.evaluateRequest(
+      new Request('https://shop.example.com.au/checkout/item', {
+        method: 'GET',
+        headers: { 'CF-IPCountry': 'US', Accept: 'text/html' },
+      }),
+    );
+    expect(out.action).toBe('respond');
+    await expect(failingGuard.flushMetrics()).resolves.toBeUndefined();
+  });
+
+  it('recovers cross-site HTML form POST via 1-shot same-origin retry (Brave iOS / Safari ITP) without weakening Login CSRF defense', async () => {
+    const authOrigin = 'https://auth.23pass.com';
+    const secretKey = 'sk_live_cb_retry_secret_0123456789';
+    const bundle = await generateTestMlDsa87Bundle();
+    const policy = {
+      hostname: 'demo.23pass.com.au',
+      mode: 'enforce' as const,
+      route_strategy: 'protect_listed' as const,
+      protected_routes: [{ pattern: '/transfers*', methods: [], gate_policy: 'all_traffic' as const }],
+      jwks: bundle.jwks,
+    };
+    const guard = new Pass23Guard({
+      siteKey: 'pk_live_cb_retry',
+      secretKey,
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      localOnly: true,
+      fallbackPolicy: policy,
+    });
+
+    // 1. Initial gated redirect sets __Host-23pass_cb_state with 30-minute TTL (Max-Age=1800)
+    const gateRes = await guard.evaluateRequest(
+      new Request('https://demo.23pass.com.au/transfers', {
+        method: 'GET',
+        headers: { 'CF-IPCountry': 'AU', Accept: 'text/html' },
+      }),
+    );
+    expect(gateRes.action).toBe('respond');
+    const rawStateSetCookie =
+      gateRes.action === 'respond'
+        ? (gateRes.response.headers
+            .getSetCookie()
+            .find((c) => c.startsWith('__Host-23pass_cb_state=')) ?? '')
+        : '';
+    expect(rawStateSetCookie).toContain('Max-Age=1800');
+    expect(rawStateSetCookie).toContain('SameSite=None');
+    expect(rawStateSetCookie).toContain('Secure');
+    const validStateCookie = rawStateSetCookie.split(';')[0]!;
+
+    const minted = await signTestEdgeJwt(
+      {
+        userId: 'usr-brave-ios',
+        tenantHostname: 'demo.23pass.com.au',
+        kycLane: 'default_id_hardened',
+        kycStrength: 'standard',
+        country: 'AU',
+        issuer: authOrigin,
+      },
+      bundle,
+    );
+
+    // 2. Cross-site browser HTML POST without state cookie (e.g. Brave iOS Shields withheld SameSite=None)
+    //    returns 200 same-origin auto-submit form (cb_retry=1) with NO Set-Cookie and WITHOUT consuming JTI
+    const crossSiteBounce = await guard.evaluateRequest(
+      new Request('https://demo.23pass.com.au/__23pass/callback', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'text/html,application/xhtml+xml',
+          'Sec-Fetch-Site': 'cross-site',
+          'Sec-Fetch-Dest': 'document',
+          'CF-IPCountry': 'AU',
+        },
+        body: new URLSearchParams({ pass_token: minted.token, next: '/transfers' }).toString(),
+      }),
+    );
+    expect(crossSiteBounce.action).toBe('respond');
+    if (crossSiteBounce.action === 'respond') {
+      expect(crossSiteBounce.response.status).toBe(200);
+      expect(crossSiteBounce.response.headers.get('Content-Type')).toContain('text/html');
+      expect(crossSiteBounce.response.headers.get('X-Frame-Options')).toBe('DENY');
+      expect(crossSiteBounce.response.headers.get('Content-Security-Policy')).toContain("frame-ancestors 'none'");
+      expect(crossSiteBounce.response.headers.getSetCookie()).toEqual([]);
+      const html = await crossSiteBounce.response.text();
+      expect(html).toContain('name="cb_retry" value="1"');
+      expect(html).toContain('action="/__23pass/callback"');
+    }
+
+    // 3. Browser immediately submits same-origin POST (now carrying first-party __Host-23pass_cb_state)
+    //    -> JTI was NOT consumed on bounce, so redemption succeeds with 303 + session cookie!
+    const sameOriginRetryOk = await guard.evaluateRequest(
+      new Request('https://demo.23pass.com.au/__23pass/callback', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'text/html,application/xhtml+xml',
+          'Sec-Fetch-Site': 'same-origin',
+          'Sec-Fetch-Dest': 'document',
+          Cookie: validStateCookie,
+          'CF-IPCountry': 'AU',
+        },
+        body: new URLSearchParams({
+          pass_token: minted.token,
+          next: '/transfers',
+          cb_retry: '1',
+        }).toString(),
+      }),
+    );
+    expect(sameOriginRetryOk.action).toBe('respond');
+    if (sameOriginRetryOk.action === 'respond') {
+      expect(sameOriginRetryOk.response.status).toBe(303);
+      expect(sameOriginRetryOk.response.headers.get('Location')).toBe('/transfers');
+      expect(
+        sameOriginRetryOk.response.headers
+          .getSetCookie()
+          .some((c) => c.startsWith('__Host-23pass_session=')),
+      ).toBe(true);
+    }
+
+    // 4. Login CSRF / uninitiated browser: same-origin retry STILL missing __Host-23pass_cb_state
+    //    is strictly rejected 403 (NO session cookie!) with a friendly HTML recovery button
+    const csrfMint = await signTestEdgeJwt(
+      {
+        userId: 'usr-csrf-attacker',
+        tenantHostname: 'demo.23pass.com.au',
+        kycLane: 'default_id_sms',
+        kycStrength: 'standard',
+        country: 'AU',
+        issuer: authOrigin,
+      },
+      bundle,
+    );
+    const csrfRetryFail = await guard.evaluateRequest(
+      new Request('https://demo.23pass.com.au/__23pass/callback', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'text/html',
+          'Sec-Fetch-Site': 'same-origin',
+          'Sec-Fetch-Dest': 'document',
+          'CF-IPCountry': 'AU',
+        },
+        body: new URLSearchParams({
+          pass_token: csrfMint.token,
+          next: '/transfers',
+          cb_retry: '1',
+        }).toString(),
+      }),
+    );
+    expect(csrfRetryFail.action).toBe('respond');
+    if (csrfRetryFail.action === 'respond') {
+      expect(csrfRetryFail.response.status).toBe(403);
+      expect(csrfRetryFail.response.headers.get('Content-Type')).toContain('text/html');
+      expect(csrfRetryFail.response.headers.getSetCookie()).toEqual([]);
+      const errHtml = await csrfRetryFail.response.text();
+      expect(errHtml).toContain('href="/transfers"');
+      expect(errHtml).toContain('demo.23pass.com.au');
+    }
+
+    // 5. Hidden iframe submission (Sec-Fetch-Dest: iframe) NEVER receives the same-origin bounce
+    const iframeRes = await guard.evaluateRequest(
+      new Request('https://demo.23pass.com.au/__23pass/callback', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'text/html',
+          'Sec-Fetch-Site': 'cross-site',
+          'Sec-Fetch-Dest': 'iframe',
+          'CF-IPCountry': 'AU',
+        },
+        body: new URLSearchParams({ pass_token: csrfMint.token, next: '/transfers' }).toString(),
+      }),
+    );
+    expect(iframeRes.action).toBe('respond');
+    if (iframeRes.action === 'respond') {
+      expect(iframeRes.response.status).toBe(403);
+      expect(await iframeRes.response.json()).toMatchObject({ code: 'missing_callback_state' });
+    }
+
+    // 6. Remote verify fallback (no jwkResolver): bounces BEFORE calling remote /api/v1/verify so JTI is not burned
+    let remoteVerifyCalls = 0;
+    const remoteGuard = new Pass23Guard({
+      siteKey: 'pk_live_cb_retry_remote',
+      secretKey,
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      localOnly: true,
+      fallbackPolicy: {
+        hostname: 'demo.23pass.com.au',
+        mode: 'enforce',
+        route_strategy: 'protect_listed',
+        protected_routes: [{ pattern: '/transfers*', methods: [], gate_policy: 'all_traffic' }],
+      },
+      fetchImpl: async () => {
+        remoteVerifyCalls += 1;
+        return Response.json({
+          valid: true,
+          user_id: 'usr-remote-brave',
+          jti: 'jti-remote-brave',
+          kyc_lane: 'default_id_hardened',
+          kyc_strength: 'standard',
+          country: 'AU',
+        });
+      },
+    });
+    const remoteBounce = await remoteGuard.evaluateRequest(
+      new Request('https://demo.23pass.com.au/__23pass/callback', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'text/html',
+          'Sec-Fetch-Site': 'cross-site',
+          'Sec-Fetch-Dest': 'document',
+          'CF-IPCountry': 'AU',
+        },
+        body: new URLSearchParams({ pass_token: csrfMint.token, next: '/transfers' }).toString(),
+      }),
+    );
+    expect(remoteBounce.action).toBe('respond');
+    if (remoteBounce.action === 'respond') {
+      expect(remoteBounce.response.status).toBe(200);
+    }
+    expect(remoteVerifyCalls).toBe(0);
   });
 });

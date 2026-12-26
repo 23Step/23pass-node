@@ -1,6 +1,6 @@
 export const PASS23_DEFAULT_AUTH_ORIGIN = 'https://auth.23pass.com';
 export const SDK_PACKAGE_NAME = '@23pass/node';
-export const SDK_PACKAGE_VERSION = '2.5.0';
+export const SDK_PACKAGE_VERSION = '2.6.0';
 
 export const SESSION_COOKIE_NAME = '__Host-23pass_session';
 export const DEV_SESSION_COOKIE_NAME = '23pass_session';

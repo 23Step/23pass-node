@@ -1,8 +1,8 @@
-import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from 'jose';
+import { createLocalJWKSet, jwtVerify } from 'jose';
 import { PASS23_DEFAULT_AUTH_ORIGIN } from './constants.js';
-import { toBase64Url } from './crypto.js';
+import { toBase64Url, type JSONWebKeySet } from './crypto.js';
 import { isCloudflareWorkersRuntime } from './geo-ip.js';
-import { normalizeKycStrength, satisfiesIdentityStrength } from './route-matcher.js';
+import { normalizeKycStrength, satisfiesIdentityStrength, stripTrailingChar } from './route-matcher.js';
 import type { KycStrength, RecordsMatchStatus } from './types.js';
 
 export interface Pass23PkcePair {
@@ -14,7 +14,7 @@ export interface Pass23PkcePair {
 }
 
 export interface BuildPass23LoginUrlOptions {
-  /** 23Pass Login / OIDC Client ID (`p23oidc_...`) from `app.23pass.com.au/admin?tab=login`. */
+  /** 23Pass Login / OIDC Client ID (`p23oidc_...`) from `app.23pass.com.au/admin/login`. */
   clientId: string;
   /** Registered callback URL (must match Allowed Redirect URIs exactly). */
   redirectUri: string;
@@ -32,6 +32,10 @@ export interface BuildPass23LoginUrlOptions {
   requireHardwareKey?: boolean;
   /** Optional OIDC `prompt` parameter (e.g. `'login'`). */
   prompt?: string;
+  /** Optional Connected Customer Org ID, `external_org_id`, or slug for brokered Enterprise SSO. */
+  organization?: string;
+  /** Optional email hint for Home Realm Discovery (auto-routes matching verified corporate domains to Enterprise SSO). */
+  loginHint?: string;
   /** Optional override for the 23Pass issuer origin (defaults to `https://auth.23pass.com`). */
   authOrigin?: string;
 }
@@ -43,6 +47,8 @@ export interface CreatePass23LoginRequestOptions {
   minStrength?: KycStrength;
   requireHardwareKey?: boolean;
   prompt?: string;
+  organization?: string;
+  loginHint?: string;
   state?: string;
   nonce?: string;
   authOrigin?: string;
@@ -78,8 +84,28 @@ export interface Pass23LoginClaims {
   verified_factors: string[];
   /** Additive verified email address (present only when `email` scope was requested and consented). */
   email?: string;
-  /** True when `email` was verified by 23Pass via OTP. */
+  /** True when `email` was verified by 23Pass via OTP or by a brokered Enterprise SSO IdP. */
   email_verified?: boolean;
+  /** Display name asserted by a brokered Enterprise SSO IdP. */
+  name?: string;
+  /** True when authenticated via a brokered Enterprise SSO Connected Customer Org IdP. */
+  sso_authenticated?: boolean;
+  /** Connected Customer Org ID (`corg_...`) when brokered via Enterprise SSO. */
+  org_id?: string;
+  /** Downstream platform's own workspace/org ID mapped onto the Connected Customer Org. */
+  external_org_id?: string | null;
+  /** Verified customer organization display name. */
+  org_name?: string;
+  /** Live 23Pass KYB verification tier of the customer organization. */
+  org_verification_tier?: 'standard' | 'kyb_verified' | 'regulated_enterprise';
+  /** Upstream corporate IdP provider identifier (e.g. `'entra'`, `'okta'`, `'google_workspace'`). */
+  idp_provider?: string;
+  /** Upstream corporate IdP protocol (`'oidc'` | `'saml'`). */
+  idp_protocol?: 'oidc' | 'saml';
+  /** Raw corporate IdP + SCIM groups. */
+  groups?: string[];
+  /** Mapped workspace roles from the customer organization's group-to-role map. */
+  roles?: string[];
 }
 
 export interface Pass23LoginUserInfo {
@@ -93,6 +119,16 @@ export interface Pass23LoginUserInfo {
   verified_factors: string[];
   email?: string;
   email_verified?: boolean;
+  name?: string;
+  sso_authenticated?: boolean;
+  org_id?: string;
+  external_org_id?: string | null;
+  org_name?: string;
+  org_verification_tier?: 'standard' | 'kyb_verified' | 'regulated_enterprise';
+  idp_provider?: string;
+  idp_protocol?: 'oidc' | 'saml';
+  groups?: string[];
+  roles?: string[];
   acr?: string;
   amr: string[];
 }
@@ -108,6 +144,8 @@ export interface VerifyPass23LoginIdTokenOptions {
   minStrength?: KycStrength;
   /** When true, requires `hardware_key_verified === true` in the signed `id_token` (FIDO2 / AAL3 / 4FA). */
   requireHardwareKey?: boolean;
+  /** When true, accepts brokered Enterprise SSO `idp_only` tokens where `sso_authenticated === true` and `kyc_verified === false`. */
+  allowIdpOnlySso?: boolean;
   /** Optional pre-fetched RS256 OIDC JWKS (skips network fetch to `/.well-known/oidc-jwks.json`). */
   jwks?: JSONWebKeySet;
   /** Optional custom fetch implementation (for tests or proxies). */
@@ -135,6 +173,8 @@ export interface ExchangePass23LoginCodeOptions {
   minStrength?: KycStrength;
   /** When true, requires `hardware_key_verified === true` in the signed `id_token` (FIDO2 / AAL3 / 4FA). */
   requireHardwareKey?: boolean;
+  /** When true, accepts brokered Enterprise SSO `idp_only` tokens where `sso_authenticated === true` and `kyc_verified === false`. */
+  allowIdpOnlySso?: boolean;
   /** Optional issuer origin override (defaults to `https://auth.23pass.com`). */
   authOrigin?: string;
   /** Optional pre-fetched RS256 OIDC JWKS (skips network fetch). */
@@ -178,7 +218,7 @@ const oidcJwksCache = new Map<
 const oidcJwksInflight = new Map<string, Promise<ReturnType<typeof createLocalJWKSet>>>();
 
 function normalizeIssuer(raw?: string): string {
-  const candidate = (raw || PASS23_DEFAULT_AUTH_ORIGIN).trim().replace(/\/+$/, '');
+  const candidate = stripTrailingChar((raw || PASS23_DEFAULT_AUTH_ORIGIN).trim(), '/');
   let parsed: URL;
   try {
     parsed = new URL(candidate);
@@ -365,6 +405,12 @@ export function buildPass23LoginUrl(options: BuildPass23LoginUrlOptions): string
   if (options.prompt?.trim()) {
     url.searchParams.set('prompt', options.prompt.trim());
   }
+  if (options.organization?.trim()) {
+    url.searchParams.set('organization', options.organization.trim());
+  }
+  if (options.loginHint?.trim()) {
+    url.searchParams.set('login_hint', options.loginHint.trim());
+  }
   return url.toString();
 }
 
@@ -389,6 +435,8 @@ export async function createPass23LoginRequest(
     minStrength: options.minStrength,
     requireHardwareKey: options.requireHardwareKey,
     prompt: options.prompt,
+    organization: options.organization,
+    loginHint: options.loginHint,
     authOrigin: issuer,
   });
   return {
@@ -469,7 +517,8 @@ export async function verifyPass23LoginIdToken(
       throw new Error('23Pass Login id_token nonce mismatch');
     }
   }
-  if (payload.kyc_verified !== true) {
+  const isIdpOnlySso = options.allowIdpOnlySso === true && payload.sso_authenticated === true;
+  if (payload.kyc_verified !== true && !isIdpOnlySso) {
     throw new Error('23Pass Login id_token is not kyc_verified');
   }
 
@@ -477,7 +526,11 @@ export async function verifyPass23LoginIdToken(
     typeof payload.kyc_strength === 'string' ? payload.kyc_strength : undefined,
     'lite',
   );
-  if (options.minStrength && !satisfiesIdentityStrength(kycStrength, options.minStrength)) {
+  if (
+    options.minStrength &&
+    !(isIdpOnlySso && payload.kyc_verified !== true) &&
+    !satisfiesIdentityStrength(kycStrength, options.minStrength)
+  ) {
     throw new Error(
       `23Pass Login assurance strength "${kycStrength}" does not meet required "${options.minStrength}"`,
     );
@@ -502,6 +555,16 @@ export async function verifyPass23LoginIdToken(
     typeof payload.email === 'string' && payload.email.trim() ? payload.email.trim() : undefined;
   const parsedEmailVerified =
     typeof payload.email_verified === 'boolean' ? payload.email_verified : undefined;
+  const parsedOrgTier =
+    payload.org_verification_tier === 'standard' ||
+    payload.org_verification_tier === 'kyb_verified' ||
+    payload.org_verification_tier === 'regulated_enterprise'
+      ? payload.org_verification_tier
+      : undefined;
+  const parsedIdpProtocol =
+    payload.idp_protocol === 'oidc' || payload.idp_protocol === 'saml'
+      ? payload.idp_protocol
+      : undefined;
 
   const aud = Array.isArray(payload.aud) ? String(payload.aud[0] ?? clientId) : String(payload.aud ?? clientId);
   return {
@@ -514,7 +577,7 @@ export async function verifyPass23LoginIdToken(
     ...(typeof payload.nonce === 'string' ? { nonce: payload.nonce } : {}),
     ...(typeof payload.acr === 'string' ? { acr: payload.acr } : {}),
     amr: Array.isArray(payload.amr) ? payload.amr.filter((x): x is string => typeof x === 'string') : [],
-    kyc_verified: true,
+    kyc_verified: payload.kyc_verified === true,
     kyc_strength: kycStrength,
     ...(parsedRecordsMatchStatus ? { records_match_status: parsedRecordsMatchStatus } : {}),
     ...(typeof payload.hardware_key_verified === 'boolean'
@@ -527,6 +590,22 @@ export async function verifyPass23LoginIdToken(
       : [],
     ...(parsedEmail ? { email: parsedEmail } : {}),
     ...(parsedEmailVerified !== undefined ? { email_verified: parsedEmailVerified } : {}),
+    ...(typeof payload.name === 'string' && payload.name.trim() ? { name: payload.name.trim() } : {}),
+    ...(payload.sso_authenticated === true ? { sso_authenticated: true } : {}),
+    ...(typeof payload.org_id === 'string' ? { org_id: payload.org_id } : {}),
+    ...(payload.external_org_id === null || typeof payload.external_org_id === 'string'
+      ? { external_org_id: payload.external_org_id }
+      : {}),
+    ...(typeof payload.org_name === 'string' ? { org_name: payload.org_name } : {}),
+    ...(parsedOrgTier ? { org_verification_tier: parsedOrgTier } : {}),
+    ...(typeof payload.idp_provider === 'string' ? { idp_provider: payload.idp_provider } : {}),
+    ...(parsedIdpProtocol ? { idp_protocol: parsedIdpProtocol } : {}),
+    ...(Array.isArray(payload.groups)
+      ? { groups: payload.groups.filter((x): x is string => typeof x === 'string') }
+      : {}),
+    ...(Array.isArray(payload.roles)
+      ? { roles: payload.roles.filter((x): x is string => typeof x === 'string') }
+      : {}),
   };
 }
 
@@ -595,6 +674,7 @@ export async function exchangePass23LoginCode(
     expectedNonce: options.expectedNonce,
     minStrength: options.minStrength,
     requireHardwareKey: options.requireHardwareKey,
+    allowIdpOnlySso: options.allowIdpOnlySso,
     jwks: options.jwks,
     fetchImpl,
     timeoutMs,
@@ -677,6 +757,28 @@ export async function fetchPass23LoginUserInfo(
     ...(parsedUserInfoEmail ? { email: parsedUserInfoEmail } : {}),
     ...(parsedUserInfoEmailVerified !== undefined
       ? { email_verified: parsedUserInfoEmailVerified }
+      : {}),
+    ...(typeof json.name === 'string' && json.name.trim() ? { name: json.name.trim() } : {}),
+    ...(json.sso_authenticated === true ? { sso_authenticated: true } : {}),
+    ...(typeof json.org_id === 'string' ? { org_id: json.org_id } : {}),
+    ...(json.external_org_id === null || typeof json.external_org_id === 'string'
+      ? { external_org_id: json.external_org_id }
+      : {}),
+    ...(typeof json.org_name === 'string' ? { org_name: json.org_name } : {}),
+    ...(json.org_verification_tier === 'standard' ||
+    json.org_verification_tier === 'kyb_verified' ||
+    json.org_verification_tier === 'regulated_enterprise'
+      ? { org_verification_tier: json.org_verification_tier }
+      : {}),
+    ...(typeof json.idp_provider === 'string' ? { idp_provider: json.idp_provider } : {}),
+    ...(json.idp_protocol === 'oidc' || json.idp_protocol === 'saml'
+      ? { idp_protocol: json.idp_protocol }
+      : {}),
+    ...(Array.isArray(json.groups)
+      ? { groups: json.groups.filter((x): x is string => typeof x === 'string') }
+      : {}),
+    ...(Array.isArray(json.roles)
+      ? { roles: json.roles.filter((x): x is string => typeof x === 'string') }
       : {}),
     ...(typeof json.acr === 'string' ? { acr: json.acr } : {}),
     amr: Array.isArray(json.amr) ? json.amr.filter((x): x is string => typeof x === 'string') : [],

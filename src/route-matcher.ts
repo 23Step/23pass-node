@@ -1,4 +1,10 @@
-import type { IdentityLane, KycStrength, ProtectedRouteRule } from './types.js';
+import type {
+  GatePolicy,
+  IdentityLane,
+  KycStrength,
+  ProtectedRouteRule,
+  UnauthAction,
+} from './types.js';
 
 export const KYC_STRENGTH_RANK: Record<KycStrength, number> = {
   lite: 1,
@@ -14,6 +20,7 @@ export function isInteractiveIdentityLane(lane?: string | null): lane is Identit
   return (
     lane === 'default_id_sms' ||
     lane === 'default_id_bank' ||
+    lane === 'default_id_hardened' ||
     lane === 'lite_sms' ||
     lane === 'lite_bank' ||
     lane === 'strong_id_sms_bank'
@@ -58,12 +65,47 @@ export function satisfiesIdentityStrength(
 }
 
 /**
+ * Linear-time helper that strips all trailing occurrences of a single character
+ * without regex backtracking (avoids polynomial ReDoS on adversarial input).
+ */
+export function stripTrailingChar(value: string, ch: string): string {
+  if (!value || ch.length !== 1) return value;
+  const code = ch.charCodeAt(0);
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === code) {
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
+/**
  * Normalizes a Host header or URL hostname (lowercased, trailing dot stripped, default ports stripped).
  */
 export function normalizeHostname(raw: string): string {
-  const trimmed = raw.trim().toLowerCase().replace(/\.+$/, '');
+  const trimmed = stripTrailingChar(raw.trim().toLowerCase(), '.');
   if (!trimmed) return '';
   return trimmed.replace(/:(80|443)$/, '');
+}
+
+function decodePathnameRounds(rawPathname: string): string {
+  let decoded = (rawPathname || '/').replace(/\0/g, '');
+  for (let i = 0; i < 3; i++) {
+    if (!decoded.includes('%')) break;
+    try {
+      const next = decodeURIComponent(decoded).replace(/\0/g, '');
+      if (next === decoded) break;
+      decoded = next;
+    } catch {
+      const next = decoded
+        .replace(/%([0-9a-fA-F]{2})/g, (_m, hex: string) =>
+          String.fromCharCode(parseInt(hex, 16)),
+        )
+        .replace(/\0/g, '');
+      if (next === decoded) break;
+      decoded = next;
+    }
+  }
+  return decoded.replace(/\0/g, '');
 }
 
 /**
@@ -72,21 +114,7 @@ export function normalizeHostname(raw: string): string {
  * (e.g. `/%61dmin`, `/public/../admin`, `/admin;v=1/users/`, `/admin//users/`).
  */
 export function canonicalizePathname(rawPathname: string): string {
-  let decoded = rawPathname || '/';
-  for (let i = 0; i < 2; i++) {
-    if (!decoded.includes('%')) break;
-    try {
-      const next = decodeURIComponent(decoded);
-      if (next === decoded) break;
-      decoded = next;
-    } catch {
-      const next = decoded.replace(/%([0-9a-fA-F]{2})/g, (_m, hex: string) =>
-        String.fromCharCode(parseInt(hex, 16)),
-      );
-      if (next === decoded) break;
-      decoded = next;
-    }
-  }
+  const decoded = decodePathnameRounds(rawPathname);
 
   const parts = decoded.replace(/\\/g, '/').split('/');
   const stack: string[] = [];
@@ -105,7 +133,58 @@ export function canonicalizePathname(rawPathname: string): string {
   return '/' + stack.join('/');
 }
 
-const RAW_TRAVERSAL_OR_ENCODED_SEP_RE = /\.\.|\\|%25|%2e|%2f|%5c|%00|\0|;/i;
+/**
+ * Normalizes a raw URL pathname WITHOUT stripping `;...` matrix parameters and WITHOUT collapsing
+ * `..` segments: strips NULs, converts `\` to `/`, collapses repeated `//`, ensures a leading `/`,
+ * and strips trailing `/` (except for `/`).
+ *
+ * Used alongside `canonicalizePathname` for `protect_listed` route matching to defeat
+ * proxy/origin canonicalization discrepancies (e.g. `/admin/..;x/users`, `/api/users/%2e%2e/profile`).
+ * NEVER pass this value to `bypass_paths`.
+ */
+export function normalizeUncollapsedPathname(rawPathname: string): string {
+  const cleaned = (rawPathname || '/').replace(/\0/g, '').replace(/\\/g, '/');
+  const collapsed = cleaned.replace(/\/{2,}/g, '/');
+  const withLead = collapsed.startsWith('/') ? collapsed : `/${collapsed}`;
+  if (withLead.length > 1 && withLead.endsWith('/')) {
+    return withLead.slice(0, -1);
+  }
+  return withLead;
+}
+
+/**
+ * Builds deduplicated candidate paths for `protect_listed` rule matching (canonical path plus
+ * uncollapsed raw/decoded variants on suspicious syntax). NEVER use for `bypass_paths`.
+ */
+export function buildProtectedRouteMatchPaths(
+  rawPathname: string,
+  canonicalPath?: string,
+): string[] {
+  const canon = canonicalPath ?? canonicalizePathname(rawPathname);
+  const paths: string[] = [canon];
+  const pushUnique = (candidate: string) => {
+    if (candidate && !paths.includes(candidate)) {
+      paths.push(candidate);
+    }
+  };
+  pushUnique(normalizeUncollapsedPathname(rawPathname));
+  if (hasSuspiciousRawPathSyntax(rawPathname)) {
+    const decoded = decodePathnameRounds(rawPathname);
+    pushUnique(normalizeUncollapsedPathname(decoded));
+    const noMatrixSegments = decoded
+      .replace(/\\/g, '/')
+      .split('/')
+      .map((seg) => {
+        const semiIdx = seg.indexOf(';');
+        return semiIdx >= 0 ? seg.slice(0, semiIdx) : seg;
+      })
+      .filter(Boolean);
+    pushUnique('/' + noMatrixSegments.join('/'));
+  }
+  return paths;
+}
+
+const RAW_TRAVERSAL_OR_ENCODED_SEP_RE = /\.\.|\\|%25|%2e|%2f|%5c|%3b|%00|\0|;/i;
 
 /**
  * Returns true if the raw (pre-canonicalized) URL path contains path traversal segments,
@@ -355,6 +434,171 @@ interface GlobRouteRule extends IndexedRouteRule {
 export interface CompiledRouteMatcher {
   isEmpty: boolean;
   match(canonicalPath: string, method: string): ProtectedRouteRule | null;
+  matchAll(candidatePath: string, method: string): ProtectedRouteRule[];
+}
+
+const UNAUTH_ACTION_RANK: Record<UnauthAction, number> = {
+  auto: 0,
+  redirect: 1,
+  json_401: 2,
+  block_403: 3,
+};
+
+/**
+ * Merges multiple matched `ProtectedRouteRule` entries using strictest-wins semantics
+ * so an overlapping weaker rule can never downgrade a stricter matched rule.
+ */
+export function mergeProtectedRouteRules(
+  rules: readonly ProtectedRouteRule[],
+  policyDefaults: {
+    gate_policy?: GatePolicy;
+    min_identity_strength?: KycStrength;
+    require_hardware_key?: boolean;
+    biometric_only?: boolean;
+    allowed_countries?: string[];
+    email_policy_hash?: string | null;
+    min_age?: number | null;
+  } = {},
+): ProtectedRouteRule {
+  const first = rules[0]!;
+  if (rules.length <= 1) return first;
+
+  const defaultGate: GatePolicy =
+    policyDefaults.gate_policy === 'all_traffic' ? 'all_traffic' : 'foreign_only';
+  const defaultStrength: KycStrength = normalizeKycStrength(
+    policyDefaults.min_identity_strength,
+    'standard',
+  );
+  const defaultHwk = policyDefaults.require_hardware_key === true;
+  const defaultBiometricOnly = policyDefaults.biometric_only === true;
+  const defaultCountries =
+    Array.isArray(policyDefaults.allowed_countries) && policyDefaults.allowed_countries.length > 0
+      ? policyDefaults.allowed_countries
+      : ['AU'];
+  const defaultEmailHash = policyDefaults.email_policy_hash ?? null;
+  const defaultMinAge =
+    typeof policyDefaults.min_age === 'number' &&
+    Number.isInteger(policyDefaults.min_age) &&
+    policyDefaults.min_age >= 1 &&
+    policyDefaults.min_age <= 120
+      ? policyDefaults.min_age
+      : null;
+
+  let mergedGate: GatePolicy = 'foreign_only';
+  let mergedStrength: KycStrength = 'lite';
+  let mergedStrengthRank = 0;
+  let mergedHwk = false;
+  let mergedBiometricOnly = false;
+  let mergedCountries: string[] | null = null;
+  let mergedEmailHash: string | null = null;
+  const mergedScopes: string[] = [];
+  let maxMinAge: number | null = null;
+  let allExplicitNullAge = true;
+  let mergedAction: UnauthAction = 'auto';
+  let mergedActionRank = 0;
+
+  for (const rule of rules) {
+    const effGate: GatePolicy = rule.gate_policy ?? defaultGate;
+    if (effGate === 'all_traffic') {
+      mergedGate = 'all_traffic';
+    }
+
+    const effStrength: KycStrength = normalizeKycStrength(
+      rule.min_identity_strength ?? defaultStrength,
+      defaultStrength,
+    );
+    const sRank = KYC_STRENGTH_RANK[effStrength];
+    if (sRank > mergedStrengthRank) {
+      mergedStrengthRank = sRank;
+      mergedStrength = effStrength;
+    }
+
+    const effHwk =
+      rule.require_hardware_key !== undefined ? Boolean(rule.require_hardware_key) : defaultHwk;
+    if (effHwk) {
+      mergedHwk = true;
+    }
+
+    const effBiometricOnly =
+      rule.biometric_only !== undefined ? Boolean(rule.biometric_only) : defaultBiometricOnly;
+    if (effBiometricOnly) {
+      mergedBiometricOnly = true;
+    }
+
+    const effCountries =
+      Array.isArray(rule.allowed_countries) && rule.allowed_countries.length > 0
+        ? rule.allowed_countries
+        : defaultCountries;
+    if (mergedCountries === null) {
+      mergedCountries = [...effCountries];
+    } else if (mergedCountries.includes('*')) {
+      mergedCountries = [...effCountries];
+    } else if (!effCountries.includes('*')) {
+      const intersection: string[] = mergedCountries.filter((c) => effCountries.includes(c));
+      mergedCountries = intersection.length > 0 ? intersection : ['AU'];
+    }
+
+    const effEmailHash =
+      rule.email_policy_hash !== undefined ? (rule.email_policy_hash ?? null) : defaultEmailHash;
+    if (effEmailHash) {
+      mergedEmailHash = effEmailHash;
+    }
+
+    if (Array.isArray(rule.required_scopes)) {
+      for (const sc of rule.required_scopes) {
+        if (typeof sc === 'string' && sc.trim() && !mergedScopes.includes(sc.trim())) {
+          mergedScopes.push(sc.trim());
+        }
+      }
+    }
+
+    if (Object.prototype.hasOwnProperty.call(rule, 'min_age') && rule.min_age !== undefined) {
+      if (rule.min_age === null) {
+        // Only exempts when ALL matched rules explicitly set min_age: null
+      } else if (
+        typeof rule.min_age === 'number' &&
+        Number.isInteger(rule.min_age) &&
+        rule.min_age >= 1 &&
+        rule.min_age <= 120
+      ) {
+        allExplicitNullAge = false;
+        if (maxMinAge === null || rule.min_age > maxMinAge) {
+          maxMinAge = rule.min_age;
+        }
+      } else {
+        allExplicitNullAge = false;
+      }
+    } else {
+      allExplicitNullAge = false;
+      if (defaultMinAge !== null && (maxMinAge === null || defaultMinAge > maxMinAge)) {
+        maxMinAge = defaultMinAge;
+      }
+    }
+
+    const act: UnauthAction = rule.unauth_action ?? 'auto';
+    const actRank = UNAUTH_ACTION_RANK[act] ?? 0;
+    if (actRank > mergedActionRank) {
+      mergedActionRank = actRank;
+      mergedAction = act;
+    }
+  }
+
+  return {
+    ...first,
+    gate_policy: mergedGate,
+    min_identity_strength: mergedStrength,
+    require_hardware_key: mergedHwk,
+    ...(mergedBiometricOnly ? { biometric_only: true } : {}),
+    ...(mergedCountries ? { allowed_countries: mergedCountries } : {}),
+    ...(mergedEmailHash ? { email_policy_hash: mergedEmailHash } : {}),
+    ...(mergedScopes.length > 0 ? { required_scopes: mergedScopes } : { required_scopes: undefined }),
+    ...(maxMinAge !== null
+      ? { min_age: maxMinAge }
+      : allExplicitNullAge
+        ? { min_age: null }
+        : { min_age: undefined }),
+    unauth_action: mergedAction,
+  };
 }
 
 export function compileRouteMatcher(rules: readonly ProtectedRouteRule[]): CompiledRouteMatcher {
@@ -449,6 +693,44 @@ export function compileRouteMatcher(rules: readonly ProtectedRouteRule[]): Compi
       }
 
       return best ? best.rule : null;
+    },
+    matchAll(candidatePath: string, method: string): ProtectedRouteRule[] {
+      if (isEmpty) return [];
+      const candidate = candidatePath.toLowerCase();
+      const upperMethod = method.toUpperCase();
+      const matched: IndexedRouteRule[] = [];
+
+      const exactMatches = exact.get(candidate);
+      if (exactMatches) {
+        for (let i = 0; i < exactMatches.length; i++) {
+          const cand = exactMatches[i]!;
+          if (cand.methods && !cand.methods.has(upperMethod)) continue;
+          matched.push(cand);
+        }
+      }
+
+      for (let i = 0; i < prefixes.length; i++) {
+        const cand = prefixes[i]!;
+        if (cand.methods && !cand.methods.has(upperMethod)) continue;
+        if (
+          cand.prefix === '/' ||
+          candidate === cand.base ||
+          candidate.startsWith(cand.prefix)
+        ) {
+          matched.push(cand);
+        }
+      }
+
+      for (let i = 0; i < globs.length; i++) {
+        const cand = globs[i]!;
+        if (cand.methods && !cand.methods.has(upperMethod)) continue;
+        if (matchGlobPattern(cand.pattern, candidate)) {
+          matched.push(cand);
+        }
+      }
+
+      matched.sort((a, b) => a.index - b.index);
+      return matched.map((m) => m.rule);
     },
   };
 }

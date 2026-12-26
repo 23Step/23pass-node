@@ -255,6 +255,7 @@ export function resolveTrustedClientIp(
   peerIp: string | null | undefined,
   trustedGeoProvider: TrustedGeoProvider,
   hasNativeCf: boolean,
+  trustForwardedWithoutPeerIp = false,
 ): NormalizedClientIp | null {
   const parsedPeer = normalizeIpToGeoPrefix(peerIp);
 
@@ -306,9 +307,11 @@ export function resolveTrustedClientIp(
     return parsedPeer;
   }
 
-  // Generic Fetch runtime without socket peer IP:
-  // Never trust spoofable CF-Connecting-IP when trustedGeoProvider !== 'cloudflare' and !hasNativeCf.
-  // Prefer rightmost public IP from X-Forwarded-For over X-Real-IP.
+  // Generic Fetch runtime without socket peer IP on an unpinned origin:
+  // Refuse untrusted X-Forwarded-For / X-Real-IP unless explicitly opted in.
+  if (!trustForwardedWithoutPeerIp) {
+    return null;
+  }
   const xff = pickRightmostPublicFromChain(headers.get('X-Forwarded-For'));
   if (xff) return xff;
   return normalizeIpToGeoPrefix(headers.get('X-Real-IP'));

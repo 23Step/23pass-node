@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.6.0 — 2026-12-26
+
+- Added dual ESM + CommonJS builds (`exports` with `import` and `require` conditions) and `sideEffects: false` for seamless Node16/NodeNext/Bundler/CommonJS consumption.
+- Added **Connected Customer Orgs & Enterprise SSO/SCIM Platform API** helpers (`createCustomerOrganization`, `getCustomerOrganization`, `listCustomerOrganizations`, `updateCustomerOrganization`, `createCustomerSsoSetupLink`, `rotateCustomerScimToken`, `configurePlatformWebhook`) plus `on_behalf_of` and `email:match` Identity support.
+- Added **Global Biometric Passport Verification**, **Country Filters**, **Email Filters**, opt-in **Hardened ID + Face Only** (`allow_id_only_hardened`), `action_guard_enabled` policy sync, and **Identity** `allow_returning_passkey` / `expected_pairwise_sub` subject lock options.
+- Restored privacy-preserving batched route/action metrics reporting (`POST /api/v1/sdk/metrics` & `guard.flushMetrics()`) and defaulted fail-open during Monitor Mode onboarding until Enforce.
+- Fixed `missing_callback_state` on mobile handoffs and strict cross-site POST browsers, and aligned Site Guard (Route Guard & Action Guard) terminology and `/admin/*` URLs.
+- **Security hardening:** Eliminated all polynomial ReDoS patterns in origin/hostname normalization (`stripTrailingChar`), enforced strict HTTPS/loopback & no-credential URL validation on `authOrigin` and `apiOrigin`, applied white-box audit remediations across callback state enforcement, matrix-parameter/encoded-dot route matching, and geo/host header validation, and upgraded dev dependency `vitest` to `^4.1.12`.
+
 ## 2.5.0 — 2026-12-21
 
 - Added `requireHardwareKey` enforcement to 23Pass Login helpers (`buildPass23LoginUrl`, `createPass23LoginRequest`, `verifyPass23LoginIdToken`, `exchangePass23LoginCode`) plus `hardware_key_verified`, `email`, `email_verified`, and `records_match_status` (Confirmation of Payee) claims on `Pass23LoginClaims` and `Pass23LoginUserInfo`.

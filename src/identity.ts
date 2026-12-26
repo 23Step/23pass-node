@@ -1,4 +1,15 @@
+import { stripTrailingChar } from './route-matcher.js';
+import type { KycStrength } from './types.js';
+
 export const DEFAULT_IDENTITY_API_ORIGIN = 'https://app.23pass.com.au';
+
+export type Pass23IdentityDocumentType = 'au_driver_licence' | 'au_passport' | 'au_photo_card';
+
+export interface Pass23IdentitySessionOptions {
+  allow_returning_passkey?: boolean;
+  allowed_document_types?: Pass23IdentityDocumentType[];
+  require_live_selfie?: boolean;
+}
 
 export type Pass23IdentitySessionType =
   | 'document_selfie'
@@ -14,12 +25,12 @@ export type Pass23IdentitySessionStatus =
   | 'expired';
 
 export interface CreateIdentitySessionOptions {
-  /** Secret API key (`sk_live_...` or `sk_test_...`) from `app.23pass.com.au/admin?tab=quickstart`. */
+  /** Secret API key (`sk_live_...` or `sk_test_...`) from `app.23pass.com.au/admin/quickstart`. */
   secretKey: string;
   /** Verification session template (defaults to `'document_selfie'`). */
   type?: Pass23IdentitySessionType;
   /** Optional minimum strength override (`'lite'` | `'standard'` | `'strong'`). */
-  requiredStrength?: 'lite' | 'standard' | 'strong';
+  requiredStrength?: KycStrength;
   /** Require tapping a physical FIDO2 USB/NFC Security Key (Pro+). */
   requireHardwareKey?: boolean;
   /** Optional ID-verified minimum age (1–120). Defaults to 18 for `'age_check'`. */
@@ -38,6 +49,14 @@ export interface CreateIdentitySessionOptions {
   expectedBsb?: string;
   /** Optional expected AU bank account number for `bank:match` (`kyb_verified`+). */
   expectedAccountNumber?: string;
+  /** Optional expected email address for `email:match` (verified via 23Pass OTP). */
+  expectedEmail?: string;
+  /** Optional org-scoped pairwise subject (`p23id_...`) from a prior verified session to lock repeat checks to the exact same verified Australian human. */
+  expectedPairwiseSub?: string;
+  /** Optional Connected Customer Org ID (`corg_...` or `external_org_id`) for platform KYB enforcement & consent branding. */
+  onBehalfOf?: string;
+  /** Optional explicit KYB tier cap (`'standard' | 'kyb_verified' | 'regulated_enterprise'`). */
+  maxVerificationTier?: Pass23OrgVerificationTier;
   /** URL to redirect back to after verification completes (`?session_id=...&status=...`). */
   returnUrl?: string;
   /** Optional HTTPS webhook URL receiving HMAC-SHA256 signed `identity.session.*` events. */
@@ -47,11 +66,7 @@ export interface CreateIdentitySessionOptions {
   /** Optional flat key-value metadata (max 10 keys). */
   metadata?: Record<string, string>;
   /** Verification session options. */
-  options?: {
-    allow_returning_passkey?: boolean;
-    allowed_document_types?: Array<'au_driver_licence' | 'au_passport' | 'au_photo_card'>;
-    require_live_selfie?: boolean;
-  };
+  options?: Pass23IdentitySessionOptions;
   /** Expiry window in minutes (default 60; Free max 1440, Paid max 10080). */
   expiresInMinutes?: number;
   /** Optional API origin override (defaults to `https://app.23pass.com.au`). */
@@ -64,7 +79,7 @@ export interface Pass23IdentityVerificationReport {
   id: string;
   object: 'identity.verification_report';
   verified_user_id: string;
-  verified_strength: 'lite' | 'standard' | 'strong';
+  verified_strength: KycStrength;
   verified_lane: string;
   verified_factors: string[];
   verified_hardware_key: boolean;
@@ -87,6 +102,11 @@ export interface Pass23IdentityVerificationReport {
     bank_institution: string | null;
     bank_name_matched: boolean;
   };
+  email_check?: {
+    status: 'verified' | 'not_required';
+    email_matched: boolean;
+    email_domain: string | null;
+  };
   identity_match: Record<string, unknown> | null;
   disclosed_claims?: Record<string, unknown> | null;
   country: string;
@@ -103,10 +123,21 @@ export interface Pass23IdentitySession {
   status: Pass23IdentitySessionStatus;
   client_secret: string;
   url: string;
-  required_strength: 'lite' | 'standard' | 'strong';
+  required_strength: KycStrength;
   require_hardware_key: boolean;
   min_age: number | null;
   required_scopes: string[];
+  on_behalf_of?: {
+    customer_org_id: string;
+    external_org_id: string | null;
+    name: string;
+    abn_acn: string | null;
+    verification_tier: Pass23OrgVerificationTier;
+  } | null;
+  expected_email_masked?: string | null;
+  expected_email_domain?: string | null;
+  has_expected_subject_lock?: boolean;
+  expected_pairwise_sub?: string | null;
   return_url: string | null;
   webhook_url: string | null;
   client_reference_id: string | null;
@@ -131,7 +162,22 @@ export interface IdentityApiCallOptions {
 }
 
 function resolveApiBase(apiOrigin?: string): string {
-  return (apiOrigin || DEFAULT_IDENTITY_API_ORIGIN).trim().replace(/\/+$/, '');
+  const candidate = stripTrailingChar((apiOrigin || DEFAULT_IDENTITY_API_ORIGIN).trim(), '/');
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error('23Pass Identity apiOrigin must be a valid URL');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('23Pass Identity apiOrigin must not contain embedded credentials');
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
+    throw new Error('23Pass Identity apiOrigin must use https:// (http:// is allowed only for localhost)');
+  }
+  return stripTrailingChar(`${parsed.origin}${parsed.pathname}`, '/');
 }
 
 async function identityApiRequest<T>(
@@ -196,6 +242,10 @@ export async function createIdentitySession(
   if (options.expectedMobile) body.expected_mobile = options.expectedMobile;
   if (options.expectedBsb) body.expected_bsb = options.expectedBsb;
   if (options.expectedAccountNumber) body.expected_account_number = options.expectedAccountNumber;
+  if (options.expectedEmail) body.expected_email = options.expectedEmail;
+  if (options.expectedPairwiseSub) body.expected_pairwise_sub = options.expectedPairwiseSub;
+  if (options.onBehalfOf) body.on_behalf_of = options.onBehalfOf;
+  if (options.maxVerificationTier) body.max_verification_tier = options.maxVerificationTier;
   if (options.returnUrl) body.return_url = options.returnUrl;
   if (options.webhookUrl) body.webhook_url = options.webhookUrl;
   if (options.clientReferenceId) body.client_reference_id = options.clientReferenceId;
@@ -210,11 +260,34 @@ export async function createIdentitySession(
   );
 }
 
+export interface GetIdentitySessionOptions extends IdentityApiCallOptions {
+  sessionId: string;
+}
+
+export interface ListIdentitySessionsOptions extends IdentityApiCallOptions {
+  status?: Pass23IdentitySessionStatus;
+  clientReferenceId?: string;
+  limit?: number;
+}
+
+export interface ListIdentitySessionsResponse {
+  sessions: Pass23IdentitySession[];
+  quota: Record<string, unknown>;
+}
+
+export interface CancelIdentitySessionOptions extends IdentityApiCallOptions {
+  sessionId: string;
+}
+
+export interface RedactIdentitySessionOptions extends IdentityApiCallOptions {
+  sessionId: string;
+}
+
 /**
  * Retrieves an existing 23Pass Identity Verification Session and its structured Verification Report.
  */
 export async function getIdentitySession(
-  options: IdentityApiCallOptions & { sessionId: string },
+  options: GetIdentitySessionOptions,
 ): Promise<Pass23IdentitySession> {
   return identityApiRequest<Pass23IdentitySession>(
     `/api/v1/identity/sessions/${encodeURIComponent(options.sessionId.trim())}`,
@@ -227,18 +300,14 @@ export async function getIdentitySession(
  * Lists recent 23Pass Identity Verification Sessions for your organisation.
  */
 export async function listIdentitySessions(
-  options: IdentityApiCallOptions & {
-    status?: Pass23IdentitySessionStatus;
-    clientReferenceId?: string;
-    limit?: number;
-  },
-): Promise<{ sessions: Pass23IdentitySession[]; quota: Record<string, unknown> }> {
+  options: ListIdentitySessionsOptions,
+): Promise<ListIdentitySessionsResponse> {
   const qs = new URLSearchParams();
   if (options.status) qs.set('status', options.status);
   if (options.clientReferenceId) qs.set('client_reference_id', options.clientReferenceId);
   if (options.limit) qs.set('limit', String(options.limit));
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
-  return identityApiRequest<{ sessions: Pass23IdentitySession[]; quota: Record<string, unknown> }>(
+  return identityApiRequest<ListIdentitySessionsResponse>(
     `/api/v1/identity/sessions${suffix}`,
     { method: 'GET' },
     options,
@@ -249,7 +318,7 @@ export async function listIdentitySessions(
  * Cancels an active `requires_input` Identity Verification Session.
  */
 export async function cancelIdentitySession(
-  options: IdentityApiCallOptions & { sessionId: string },
+  options: CancelIdentitySessionOptions,
 ): Promise<Pass23IdentitySession> {
   return identityApiRequest<Pass23IdentitySession>(
     `/api/v1/identity/sessions/${encodeURIComponent(options.sessionId.trim())}/cancel`,
@@ -262,11 +331,248 @@ export async function cancelIdentitySession(
  * Immediately redacts short-lived disclosed claims and masked hints on an Identity Verification Session.
  */
 export async function redactIdentitySession(
-  options: IdentityApiCallOptions & { sessionId: string },
+  options: RedactIdentitySessionOptions,
 ): Promise<Pass23IdentitySession> {
   return identityApiRequest<Pass23IdentitySession>(
     `/api/v1/identity/sessions/${encodeURIComponent(options.sessionId.trim())}/redact`,
     { method: 'POST', body: '{}' },
+    options,
+  );
+}
+
+// ==================== CONNECTED CUSTOMER ORGS & ENTERPRISE SSO/SCIM PLATFORM API ====================
+
+export type Pass23OrgVerificationTier = 'standard' | 'kyb_verified' | 'regulated_enterprise';
+export type Pass23SsoAssurancePolicy = 'idp_only' | 'idp_plus_23pass';
+
+export interface Pass23PlatformCustomerOrg {
+  id: string;
+  object: 'platform.customer_organization';
+  platform_org_id: string;
+  external_org_id: string | null;
+  name: string;
+  slug: string;
+  abn_acn: string | null;
+  verified_domains: string[];
+  verification_tier: Pass23OrgVerificationTier;
+  kyb_notes: string | null;
+  kyb_verified_at: string | null;
+  sso: {
+    enabled: boolean;
+    enforce_sso: boolean;
+    assurance_policy: Pass23SsoAssurancePolicy;
+    min_strength: KycStrength;
+    require_hardware_key: boolean;
+    provider: string | null;
+    protocol: 'oidc' | 'saml' | null;
+    display_name: string | null;
+    issuer_url: string | null;
+    client_id: string | null;
+    has_client_secret: boolean;
+    saml_idp_entity_id: string | null;
+    saml_idp_sso_url: string | null;
+    saml_certificate_count: number;
+    default_role: string;
+    group_role_map: Record<string, string[]>;
+    sp_endpoints: {
+      oidc_redirect_uri: string;
+      saml_entity_id: string;
+      saml_acs_url: string;
+      saml_metadata_url: string;
+      scim_base_url: string;
+    };
+  };
+  scim: {
+    enabled: boolean;
+    token_prefix: string | null;
+    base_url: string;
+  };
+  webhook_url: string | null;
+  status: 'active' | 'suspended';
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreatePlatformCustomerOrgOptions extends IdentityApiCallOptions {
+  externalOrgId?: string;
+  name: string;
+  slug?: string;
+  abnAcn?: string | null;
+  verifiedDomains?: string[];
+  ssoEnforce?: boolean;
+  ssoAssurancePolicy?: Pass23SsoAssurancePolicy;
+  ssoMinStrength?: KycStrength;
+  ssoRequireHardwareKey?: boolean;
+  webhookUrl?: string | null;
+}
+
+export interface CreatePlatformCustomerOrgResponse {
+  organization: Pass23PlatformCustomerOrg;
+  created: boolean;
+}
+
+export interface GetPlatformCustomerOrgOptions extends IdentityApiCallOptions {
+  customerOrgId: string;
+}
+
+export interface PlatformCustomerOrgResponse {
+  organization: Pass23PlatformCustomerOrg;
+}
+
+export interface ListPlatformCustomerOrgsOptions extends IdentityApiCallOptions {
+  search?: string;
+  externalOrgId?: string;
+  limit?: number;
+}
+
+export interface ListPlatformCustomerOrgsResponse {
+  organizations: Pass23PlatformCustomerOrg[];
+  total: number;
+}
+
+export interface UpdatePlatformCustomerOrgOptions extends IdentityApiCallOptions {
+  customerOrgId: string;
+  patch: Record<string, unknown>;
+}
+
+export interface CreateCustomerOrgSsoSetupLinkOptions extends IdentityApiCallOptions {
+  customerOrgId: string;
+  returnUrl?: string;
+  expiresInMinutes?: number;
+}
+
+export interface CustomerOrgSsoSetupLinkResponse {
+  customer_org_id: string;
+  url: string;
+  token: string;
+  expires_at: string;
+}
+
+export interface RotateCustomerOrgScimTokenOptions extends IdentityApiCallOptions {
+  customerOrgId: string;
+}
+
+export interface RotateCustomerOrgScimTokenResponse {
+  customer_org_id: string;
+  scim_base_url: string;
+  token: string;
+  token_prefix: string;
+}
+
+export interface UpdatePlatformWebhookUrlOptions extends IdentityApiCallOptions {
+  webhookUrl: string | null;
+}
+
+export interface UpdatePlatformWebhookUrlResponse {
+  platform_org_id: string;
+  webhook_url: string | null;
+}
+
+export interface Verify23PassWebhookSignatureInput {
+  rawBody: string;
+  signatureHeader: string | null | undefined;
+  webhookSecret: string;
+  toleranceSeconds?: number;
+  nowUnixSeconds?: number;
+}
+
+export interface Verify23PassWebhookSignatureResult {
+  valid: boolean;
+  reason?:
+    | 'missing_signature_header'
+    | 'missing_webhook_secret'
+    | 'malformed_signature_header'
+    | 'timestamp_out_of_tolerance'
+    | 'signature_mismatch';
+  timestamp?: number;
+}
+
+export async function createPlatformCustomerOrg(
+  options: CreatePlatformCustomerOrgOptions,
+): Promise<CreatePlatformCustomerOrgResponse> {
+  const body: Record<string, unknown> = { name: options.name };
+  if (options.externalOrgId) body.external_org_id = options.externalOrgId;
+  if (options.slug) body.slug = options.slug;
+  if (options.abnAcn !== undefined) body.abn_acn = options.abnAcn;
+  if (options.verifiedDomains) body.verified_domains = options.verifiedDomains;
+  if (options.ssoEnforce !== undefined) body.sso_enforce = options.ssoEnforce;
+  if (options.ssoAssurancePolicy) body.sso_assurance_policy = options.ssoAssurancePolicy;
+  if (options.ssoMinStrength) body.sso_min_strength = options.ssoMinStrength;
+  if (options.ssoRequireHardwareKey !== undefined) {
+    body.sso_require_hardware_key = options.ssoRequireHardwareKey;
+  }
+  if (options.webhookUrl !== undefined) body.webhook_url = options.webhookUrl;
+  return identityApiRequest<CreatePlatformCustomerOrgResponse>(
+    '/api/v1/platform/organizations',
+    { method: 'POST', body: JSON.stringify(body) },
+    options,
+  );
+}
+
+export async function getPlatformCustomerOrg(
+  options: GetPlatformCustomerOrgOptions,
+): Promise<PlatformCustomerOrgResponse> {
+  return identityApiRequest<PlatformCustomerOrgResponse>(
+    `/api/v1/platform/organizations/${encodeURIComponent(options.customerOrgId.trim())}`,
+    { method: 'GET' },
+    options,
+  );
+}
+
+export async function listPlatformCustomerOrgs(
+  options: ListPlatformCustomerOrgsOptions,
+): Promise<ListPlatformCustomerOrgsResponse> {
+  const qs = new URLSearchParams();
+  if (options.search) qs.set('search', options.search);
+  if (options.externalOrgId) qs.set('external_org_id', options.externalOrgId);
+  if (options.limit) qs.set('limit', String(options.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return identityApiRequest<ListPlatformCustomerOrgsResponse>(
+    `/api/v1/platform/organizations${suffix}`,
+    { method: 'GET' },
+    options,
+  );
+}
+
+export async function updatePlatformCustomerOrg(
+  options: UpdatePlatformCustomerOrgOptions,
+): Promise<PlatformCustomerOrgResponse> {
+  return identityApiRequest<PlatformCustomerOrgResponse>(
+    `/api/v1/platform/organizations/${encodeURIComponent(options.customerOrgId.trim())}`,
+    { method: 'PATCH', body: JSON.stringify(options.patch) },
+    options,
+  );
+}
+
+export async function createCustomerOrgSsoSetupLink(
+  options: CreateCustomerOrgSsoSetupLinkOptions,
+): Promise<CustomerOrgSsoSetupLinkResponse> {
+  const body: Record<string, unknown> = {};
+  if (options.returnUrl) body.return_url = options.returnUrl;
+  if (options.expiresInMinutes !== undefined) body.expires_in_minutes = options.expiresInMinutes;
+  return identityApiRequest<CustomerOrgSsoSetupLinkResponse>(
+    `/api/v1/platform/organizations/${encodeURIComponent(options.customerOrgId.trim())}/sso/setup-link`,
+    { method: 'POST', body: JSON.stringify(body) },
+    options,
+  );
+}
+
+export async function rotateCustomerOrgScimToken(
+  options: RotateCustomerOrgScimTokenOptions,
+): Promise<RotateCustomerOrgScimTokenResponse> {
+  return identityApiRequest<RotateCustomerOrgScimTokenResponse>(
+    `/api/v1/platform/organizations/${encodeURIComponent(options.customerOrgId.trim())}/scim/token`,
+    { method: 'POST', body: '{}' },
+    options,
+  );
+}
+
+export async function updatePlatformWebhookUrl(
+  options: UpdatePlatformWebhookUrlOptions,
+): Promise<UpdatePlatformWebhookUrlResponse> {
+  return identityApiRequest<UpdatePlatformWebhookUrlResponse>(
+    '/api/v1/platform/webhook',
+    { method: 'PATCH', body: JSON.stringify({ webhook_url: options.webhookUrl }) },
     options,
   );
 }
@@ -284,13 +590,9 @@ function timingSafeEqualHex(a: string, b: string): boolean {
  * Verifies the HMAC-SHA256 `X-23Pass-Signature` webhook header (`t=<unix>,v1=<hex>`)
  * using Web Crypto (works across Node.js 20+, Cloudflare Workers, Deno, Bun, and Edge runtimes).
  */
-export async function verify23PassWebhookSignature(input: {
-  rawBody: string;
-  signatureHeader: string | null | undefined;
-  webhookSecret: string;
-  toleranceSeconds?: number;
-  nowUnixSeconds?: number;
-}): Promise<{ valid: boolean; reason?: string; timestamp?: number }> {
+export async function verify23PassWebhookSignature(
+  input: Verify23PassWebhookSignatureInput,
+): Promise<Verify23PassWebhookSignatureResult> {
   if (!input.signatureHeader) {
     return { valid: false, reason: 'missing_signature_header' };
   }
