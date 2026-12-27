@@ -4195,7 +4195,7 @@ describe('@23pass/node Route Guard Middleware & Action Guard Verifier', () => {
     const secretKey = 'sk_live_cb_retry_secret_0123456789';
     const bundle = await generateTestMlDsa87Bundle();
     const policy = {
-      hostname: 'demo.23pass.com.au',
+      hostname: 'try23pass.com.au',
       mode: 'enforce' as const,
       route_strategy: 'protect_listed' as const,
       protected_routes: [{ pattern: '/transfers*', methods: [], gate_policy: 'all_traffic' as const }],
@@ -4212,7 +4212,7 @@ describe('@23pass/node Route Guard Middleware & Action Guard Verifier', () => {
 
     // 1. Initial gated redirect sets __Host-23pass_cb_state with 30-minute TTL (Max-Age=1800)
     const gateRes = await guard.evaluateRequest(
-      new Request('https://demo.23pass.com.au/transfers', {
+      new Request('https://try23pass.com.au/transfers', {
         method: 'GET',
         headers: { 'CF-IPCountry': 'AU', Accept: 'text/html' },
       }),
@@ -4232,7 +4232,7 @@ describe('@23pass/node Route Guard Middleware & Action Guard Verifier', () => {
     const minted = await signTestEdgeJwt(
       {
         userId: 'usr-brave-ios',
-        tenantHostname: 'demo.23pass.com.au',
+        tenantHostname: 'try23pass.com.au',
         kycLane: 'default_id_hardened',
         kycStrength: 'standard',
         country: 'AU',
@@ -4244,7 +4244,7 @@ describe('@23pass/node Route Guard Middleware & Action Guard Verifier', () => {
     // 2. Cross-site browser HTML POST without state cookie (e.g. Brave iOS Shields withheld SameSite=None)
     //    returns 200 same-origin auto-submit form (cb_retry=1) with NO Set-Cookie and WITHOUT consuming JTI
     const crossSiteBounce = await guard.evaluateRequest(
-      new Request('https://demo.23pass.com.au/__23pass/callback', {
+      new Request('https://try23pass.com.au/__23pass/callback', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -4271,7 +4271,7 @@ describe('@23pass/node Route Guard Middleware & Action Guard Verifier', () => {
     // 3. Browser immediately submits same-origin POST (now carrying first-party __Host-23pass_cb_state)
     //    -> JTI was NOT consumed on bounce, so redemption succeeds with 303 + session cookie!
     const sameOriginRetryOk = await guard.evaluateRequest(
-      new Request('https://demo.23pass.com.au/__23pass/callback', {
+      new Request('https://try23pass.com.au/__23pass/callback', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -4304,7 +4304,7 @@ describe('@23pass/node Route Guard Middleware & Action Guard Verifier', () => {
     const csrfMint = await signTestEdgeJwt(
       {
         userId: 'usr-csrf-attacker',
-        tenantHostname: 'demo.23pass.com.au',
+        tenantHostname: 'try23pass.com.au',
         kycLane: 'default_id_sms',
         kycStrength: 'standard',
         country: 'AU',
@@ -4313,7 +4313,7 @@ describe('@23pass/node Route Guard Middleware & Action Guard Verifier', () => {
       bundle,
     );
     const csrfRetryFail = await guard.evaluateRequest(
-      new Request('https://demo.23pass.com.au/__23pass/callback', {
+      new Request('https://try23pass.com.au/__23pass/callback', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -4336,12 +4336,12 @@ describe('@23pass/node Route Guard Middleware & Action Guard Verifier', () => {
       expect(csrfRetryFail.response.headers.getSetCookie()).toEqual([]);
       const errHtml = await csrfRetryFail.response.text();
       expect(errHtml).toContain('href="/transfers"');
-      expect(errHtml).toContain('demo.23pass.com.au');
+      expect(errHtml).toContain('try23pass.com.au');
     }
 
     // 5. Hidden iframe submission (Sec-Fetch-Dest: iframe) NEVER receives the same-origin bounce
     const iframeRes = await guard.evaluateRequest(
-      new Request('https://demo.23pass.com.au/__23pass/callback', {
+      new Request('https://try23pass.com.au/__23pass/callback', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
@@ -4368,7 +4368,7 @@ describe('@23pass/node Route Guard Middleware & Action Guard Verifier', () => {
       trustedGeoProvider: 'cloudflare',
       localOnly: true,
       fallbackPolicy: {
-        hostname: 'demo.23pass.com.au',
+        hostname: 'try23pass.com.au',
         mode: 'enforce',
         route_strategy: 'protect_listed',
         protected_routes: [{ pattern: '/transfers*', methods: [], gate_policy: 'all_traffic' }],
@@ -4386,7 +4386,7 @@ describe('@23pass/node Route Guard Middleware & Action Guard Verifier', () => {
       },
     });
     const remoteBounce = await remoteGuard.evaluateRequest(
-      new Request('https://demo.23pass.com.au/__23pass/callback', {
+      new Request('https://try23pass.com.au/__23pass/callback', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',
