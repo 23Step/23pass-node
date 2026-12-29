@@ -3,12 +3,31 @@ import type { KycStrength } from './types.js';
 
 export const DEFAULT_IDENTITY_API_ORIGIN = 'https://app.23pass.com.au';
 
-export type Pass23IdentityDocumentType = 'au_driver_licence' | 'au_passport' | 'au_photo_card';
+export type Pass23IdentityDocumentType =
+  | 'au_driver_licence'
+  | 'au_passport'
+  | 'au_photo_card'
+  | 'au_immicard'
+  | 'global_passport';
+
+export interface Pass23IdentityDvsConsent {
+  version: string;
+  recipient_name: string;
+  purpose?: string;
+  privacy_policy_url?: string;
+}
 
 export interface Pass23IdentitySessionOptions {
   allow_returning_passkey?: boolean;
   allowed_document_types?: Pass23IdentityDocumentType[];
   require_live_selfie?: boolean;
+  require_medicare?: boolean;
+  max_id_age_days?: number;
+  allow_biometric?: boolean;
+  biometric_only?: boolean;
+  allowed_countries?: string[];
+  allowed_physical_countries?: string[];
+  email_filter?: Record<string, unknown>;
 }
 
 export type Pass23IdentitySessionType =
@@ -33,6 +52,24 @@ export interface CreateIdentitySessionOptions {
   requiredStrength?: KycStrength;
   /** Require tapping a physical FIDO2 USB/NFC Security Key (Pro+). */
   requireHardwareKey?: boolean;
+  /** Require supplementary AU Medicare Card (available when Standard, Strong, or Biometric is ON). */
+  requireMedicare?: boolean;
+  /** Maximum acceptable age in days of an existing verified Photo ID before requiring fresh capture (1–3650). */
+  maxIdAgeDays?: number;
+  /** Explicit IVS Act 2023 DVS disclosure consent metadata (required when requesting DVS scopes). */
+  dvsConsent?: Pass23IdentityDvsConsent;
+  /** Configurable TTL in minutes for short-lived encrypted `disclosed_claims` (5–1440; default 15). */
+  disclosedClaimsTtlMinutes?: number;
+  /** Allow Biometric (Photo ID + 3D Selfie) mode without AU SMS/Bank. */
+  allowBiometric?: boolean;
+  /** Restrict verification to Biometric mode only. */
+  biometricOnly?: boolean;
+  /** Allowed ISO-3166-1 alpha-2 ID issuing countries (e.g. `['AU']` or `['*']`). */
+  allowedCountries?: string[];
+  /** Allowed ISO-3166-1 alpha-2 physical/IP location countries (e.g. `['*']` Any Country default, `['AU']`, or custom ISO-2 list). */
+  allowedPhysicalCountries?: string[];
+  /** Orthogonal email filter policy. */
+  emailFilter?: Record<string, unknown>;
   /** Optional ID-verified minimum age (1–120). Defaults to 18 for `'age_check'`. */
   minAge?: number;
   /** Optional requested identity scopes (gated by org verification tier). */
@@ -89,18 +126,30 @@ export interface Pass23IdentityVerificationReport {
     status: 'verified' | 'not_required';
     doc_type: string | null;
     doc_issuer_state: string | null;
+    issuing_country?: string | null;
+    nationality?: string | null;
+    document_expiry_ym?: string | null;
+    document_verified_at?: string | null;
     ephemeral_zero_storage: true;
   };
   selfie_check: {
     status: 'verified' | 'not_required';
     liveness_verified: boolean;
     face_matched: boolean;
+    liveness_method?: string | null;
+    biometric_verified_at?: string | null;
   };
   bank_check: {
     status: 'verified' | 'not_required';
     apra_adi_verified: boolean;
     bank_institution: string | null;
     bank_name_matched: boolean;
+    cop_status?: string | null;
+  };
+  medicare_check?: {
+    status: 'verified' | 'not_required';
+    valid_to: string | null;
+    verified_at: string | null;
   };
   email_check?: {
     status: 'verified' | 'not_required';
@@ -109,8 +158,25 @@ export interface Pass23IdentityVerificationReport {
   };
   identity_match: Record<string, unknown> | null;
   disclosed_claims?: Record<string, unknown> | null;
-  country: string;
-  is_au_vpn: boolean;
+  consent_attestation?: {
+    consented_at: string;
+    consent_version: string;
+    consent_text_hash: string;
+    dvs_consent_included: boolean;
+    purpose?: string | null;
+    delegated_agent_name?: string | null;
+    on_behalf_of_name?: string | null;
+    on_behalf_of_abn_acn?: string | null;
+    privacy_policy_url?: string | null;
+    scopes: string[];
+  } | null;
+  signed_evidence_jwt?: string | null;
+  /** Physical / network IP geolocation country observed at verification completion (present ONLY when `location:country` scope is requested). */
+  country?: string;
+  /** Verified government ID / document country of the caller (present ONLY when `identity:country`, `country:<ISO2>`, `identity:document_metadata`, or DVS document scope is requested). */
+  identity_country?: string;
+  /** Australian VPN exit signal (present ONLY when `location:country` scope is requested). */
+  is_au_vpn?: boolean;
   receipt_hash: string;
   verified_at: string;
 }
@@ -125,6 +191,10 @@ export interface Pass23IdentitySession {
   url: string;
   required_strength: KycStrength;
   require_hardware_key: boolean;
+  require_medicare?: boolean;
+  max_id_age_days?: number | null;
+  dvs_consent_required?: boolean;
+  delegated_dvs_agent_name?: string | null;
   min_age: number | null;
   required_scopes: string[];
   on_behalf_of?: {
@@ -132,6 +202,8 @@ export interface Pass23IdentitySession {
     external_org_id: string | null;
     name: string;
     abn_acn: string | null;
+    austrac_enrolment_id?: string | null;
+    privacy_policy_url?: string | null;
     verification_tier: Pass23OrgVerificationTier;
   } | null;
   expected_email_masked?: string | null;
@@ -234,6 +306,19 @@ export async function createIdentitySession(
   };
   if (options.requiredStrength) body.required_strength = options.requiredStrength;
   if (options.requireHardwareKey !== undefined) body.require_hardware_key = options.requireHardwareKey;
+  if (options.requireMedicare !== undefined) body.require_medicare = options.requireMedicare;
+  if (options.maxIdAgeDays !== undefined) body.max_id_age_days = options.maxIdAgeDays;
+  if (options.dvsConsent) body.dvs_consent = options.dvsConsent;
+  if (options.disclosedClaimsTtlMinutes !== undefined) {
+    body.disclosed_claims_ttl_minutes = options.disclosedClaimsTtlMinutes;
+  }
+  if (options.allowBiometric !== undefined) body.allow_biometric = options.allowBiometric;
+  if (options.biometricOnly !== undefined) body.biometric_only = options.biometricOnly;
+  if (options.allowedCountries) body.allowed_countries = options.allowedCountries;
+  if (options.allowedPhysicalCountries) {
+    body.allowed_physical_countries = options.allowedPhysicalCountries;
+  }
+  if (options.emailFilter) body.email_filter = options.emailFilter;
   if (options.minAge !== undefined) body.min_age = options.minAge;
   if (options.requiredScopes) body.required_scopes = options.requiredScopes;
   if (options.expectedFullName) body.expected_full_name = options.expectedFullName;
@@ -353,6 +438,8 @@ export interface Pass23PlatformCustomerOrg {
   name: string;
   slug: string;
   abn_acn: string | null;
+  austrac_enrolment_id?: string | null;
+  privacy_policy_url?: string | null;
   verified_domains: string[];
   verification_tier: Pass23OrgVerificationTier;
   kyb_notes: string | null;
@@ -398,6 +485,8 @@ export interface CreatePlatformCustomerOrgOptions extends IdentityApiCallOptions
   name: string;
   slug?: string;
   abnAcn?: string | null;
+  austracEnrolmentId?: string | null;
+  privacyPolicyUrl?: string | null;
   verifiedDomains?: string[];
   ssoEnforce?: boolean;
   ssoAssurancePolicy?: Pass23SsoAssurancePolicy;
@@ -494,6 +583,12 @@ export async function createPlatformCustomerOrg(
   if (options.externalOrgId) body.external_org_id = options.externalOrgId;
   if (options.slug) body.slug = options.slug;
   if (options.abnAcn !== undefined) body.abn_acn = options.abnAcn;
+  if (options.austracEnrolmentId !== undefined) {
+    body.austrac_enrolment_id = options.austracEnrolmentId;
+  }
+  if (options.privacyPolicyUrl !== undefined) {
+    body.privacy_policy_url = options.privacyPolicyUrl;
+  }
   if (options.verifiedDomains) body.verified_domains = options.verifiedDomains;
   if (options.ssoEnforce !== undefined) body.sso_enforce = options.ssoEnforce;
   if (options.ssoAssurancePolicy) body.sso_assurance_policy = options.ssoAssurancePolicy;

@@ -20,7 +20,7 @@ export function isInteractiveIdentityLane(lane?: string | null): lane is Identit
   return (
     lane === 'default_id_sms' ||
     lane === 'default_id_bank' ||
-    lane === 'default_id_hardened' ||
+    lane === 'default_id_biometric' ||
     lane === 'lite_sms' ||
     lane === 'lite_bank' ||
     lane === 'strong_id_sms_bank'
@@ -456,6 +456,7 @@ export function mergeProtectedRouteRules(
     require_hardware_key?: boolean;
     biometric_only?: boolean;
     allowed_countries?: string[];
+    allowed_physical_countries?: string[];
     email_policy_hash?: string | null;
     min_age?: number | null;
   } = {},
@@ -475,6 +476,11 @@ export function mergeProtectedRouteRules(
     Array.isArray(policyDefaults.allowed_countries) && policyDefaults.allowed_countries.length > 0
       ? policyDefaults.allowed_countries
       : ['AU'];
+  const defaultPhysicalCountries =
+    Array.isArray(policyDefaults.allowed_physical_countries) &&
+    policyDefaults.allowed_physical_countries.length > 0
+      ? policyDefaults.allowed_physical_countries
+      : ['*'];
   const defaultEmailHash = policyDefaults.email_policy_hash ?? null;
   const defaultMinAge =
     typeof policyDefaults.min_age === 'number' &&
@@ -490,6 +496,7 @@ export function mergeProtectedRouteRules(
   let mergedHwk = false;
   let mergedBiometricOnly = false;
   let mergedCountries: string[] | null = null;
+  let mergedPhysicalCountries: string[] | null = null;
   let mergedEmailHash: string | null = null;
   const mergedScopes: string[] = [];
   let maxMinAge: number | null = null;
@@ -525,17 +532,32 @@ export function mergeProtectedRouteRules(
       mergedBiometricOnly = true;
     }
 
-    const effCountries =
-      Array.isArray(rule.allowed_countries) && rule.allowed_countries.length > 0
-        ? rule.allowed_countries
-        : defaultCountries;
+    const effCountries = Array.isArray(rule.allowed_countries)
+      ? rule.allowed_countries
+      : defaultCountries;
     if (mergedCountries === null) {
       mergedCountries = [...effCountries];
     } else if (mergedCountries.includes('*')) {
       mergedCountries = [...effCountries];
     } else if (!effCountries.includes('*')) {
       const intersection: string[] = mergedCountries.filter((c) => effCountries.includes(c));
-      mergedCountries = intersection.length > 0 ? intersection : ['AU'];
+      // HIGH-09 (Internal Pentest #2): Preserve empty intersection [] (fail-closed deny-all)
+      // instead of falling back to ['AU'], matching `allowed_physical_countries`.
+      mergedCountries = intersection;
+    }
+
+    const effPhysicalCountries = Array.isArray(rule.allowed_physical_countries)
+      ? rule.allowed_physical_countries
+      : defaultPhysicalCountries;
+    if (mergedPhysicalCountries === null) {
+      mergedPhysicalCountries = [...effPhysicalCountries];
+    } else if (mergedPhysicalCountries.includes('*')) {
+      mergedPhysicalCountries = [...effPhysicalCountries];
+    } else if (!effPhysicalCountries.includes('*')) {
+      const physIntersection: string[] = mergedPhysicalCountries.filter((c) =>
+        effPhysicalCountries.includes(c),
+      );
+      mergedPhysicalCountries = physIntersection;
     }
 
     const effEmailHash =
@@ -590,6 +612,9 @@ export function mergeProtectedRouteRules(
     require_hardware_key: mergedHwk,
     ...(mergedBiometricOnly ? { biometric_only: true } : {}),
     ...(mergedCountries ? { allowed_countries: mergedCountries } : {}),
+    ...(mergedPhysicalCountries
+      ? { allowed_physical_countries: mergedPhysicalCountries }
+      : {}),
     ...(mergedEmailHash ? { email_policy_hash: mergedEmailHash } : {}),
     ...(mergedScopes.length > 0 ? { required_scopes: mergedScopes } : { required_scopes: undefined }),
     ...(maxMinAge !== null
