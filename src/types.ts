@@ -10,7 +10,7 @@ export type TenantStatus = 'active' | 'disabled';
 export type IdentityLane =
   | 'default_id_sms'
   | 'default_id_bank'
-  | 'default_id_hardened'
+  | 'default_id_biometric'
   | 'lite_sms'
   | 'lite_bank'
   | 'strong_id_sms_bank';
@@ -30,12 +30,13 @@ export interface ProtectedRouteRule {
   /** Optional per-route requirement for a verified non-exportable physical security key (FIDO2 / AAL3). */
   require_hardware_key?: boolean;
   /** Optional per-route opt-in enabling Biometric ID + 3D Face mode. */
-  allow_id_only_hardened?: boolean;
   allow_biometric?: boolean;
   /** When true, turns off AU SMS/Bank rails on this route and runs Biometric ID + Face only. */
   biometric_only?: boolean;
-  /** Optional per-route ISO-2 country filter (`['AU']`, `['*']`, or specific ISO-2 codes). */
+  /** Optional per-route accepted ID/document ISO-2 country filter (`['AU']`, `['*']`, or specific ISO-2 codes). */
   allowed_countries?: string[];
+  /** Optional per-route allowed physical/IP location ISO-2 country filter (`['*']` Any Country default, `['AU']`, or specific ISO-2 codes). */
+  allowed_physical_countries?: string[];
   /** Non-PII SHA-256 digest of the route's active Email Filter policy (if configured). */
   email_policy_hash?: string | null;
   /** Optional per-route minimum age override (`1..120`, `null` = explicitly disable site age gate, `undefined` = inherit). */
@@ -92,11 +93,12 @@ export interface SdkPolicySnapshot {
   min_identity_strength: KycStrength;
   /** When true, routes require a verified non-exportable physical security key (`hwk: true`). */
   require_hardware_key?: boolean;
-  allow_id_only_hardened?: boolean;
   allow_biometric?: boolean;
   biometric_only?: boolean;
-  /** Site-level ISO-2 country filter (`['AU']` default, `['*']` Global, or ISO-2 allowlist). */
+  /** Site-level accepted ID/document ISO-2 country filter (`['AU']` default, `['*']` Global, or ISO-2 allowlist). */
   allowed_countries?: string[];
+  /** Site-level allowed physical/IP location ISO-2 country filter (`['*']` Any Country default, `['AU']`, or ISO-2 allowlist). */
+  allowed_physical_countries?: string[];
   /** Non-PII SHA-256 digest of the site's active Email Filter policy (null when off). */
   email_policy_hash?: string | null;
   /** Optional site-level default minimum age (`1..120`, or `null` when disabled). */
@@ -146,6 +148,8 @@ export interface SdkVerifyTokenResponse {
   kyc_strength?: KycStrength;
   records_match_status?: RecordsMatchStatus;
   hardware_key_verified?: boolean;
+  email_verified?: boolean;
+  email_policy_hash?: string;
   scopes?: string[];
   missing_scopes?: string[];
   session_max_age?: number;
@@ -222,10 +226,9 @@ function parseProtectedRouteRule(raw: unknown): ProtectedRouteRule | null {
   }
 
   let allowBiometric: boolean | undefined;
-  if (raw.allow_biometric !== undefined || raw.allow_id_only_hardened !== undefined) {
-    const val = raw.allow_biometric ?? raw.allow_id_only_hardened;
-    if (typeof val !== 'boolean') return null;
-    allowBiometric = val;
+  if (raw.allow_biometric !== undefined) {
+    if (typeof raw.allow_biometric !== 'boolean') return null;
+    allowBiometric = raw.allow_biometric;
   }
 
   let biometricOnly: boolean | undefined;
@@ -242,9 +245,27 @@ function parseProtectedRouteRule(raw: unknown): ProtectedRouteRule | null {
     const cleanCountries = raw.allowed_countries
       .map((c) => c.trim().toUpperCase())
       .filter((c) => c === '*' || /^[A-Z]{2}$/.test(c));
-    if (cleanCountries.length > 0) {
-      allowedCountries = cleanCountries.includes('*') ? ['*'] : Array.from(new Set(cleanCountries));
+    allowedCountries = cleanCountries.includes('*')
+      ? ['*']
+      : Array.from(new Set(cleanCountries));
+  }
+
+  let allowedPhysicalCountries: string[] | undefined;
+  if (raw.allowed_physical_countries !== undefined) {
+    if (
+      !isStringArray(raw.allowed_physical_countries) ||
+      raw.allowed_physical_countries.length > 250
+    ) {
+      return null;
     }
+    const cleanPhysical = raw.allowed_physical_countries
+      .map((c) => c.trim().toUpperCase())
+      .filter((c) => c === '*' || /^[A-Z]{2}$/.test(c));
+    // HIGH-08: Preserve explicit/unrecognized empty arrays as [] (fail-closed deny-all)
+    // instead of leaving undefined (which falls back to ['*'] allow-all).
+    allowedPhysicalCountries = cleanPhysical.includes('*')
+      ? ['*']
+      : Array.from(new Set(cleanPhysical));
   }
 
   let emailPolicyHash: string | null | undefined;
@@ -299,11 +320,10 @@ function parseProtectedRouteRule(raw: unknown): ProtectedRouteRule | null {
     ...(gatePolicy ? { gate_policy: gatePolicy } : {}),
     ...(minIdentityStrength ? { min_identity_strength: minIdentityStrength } : {}),
     ...(requireHardwareKey !== undefined ? { require_hardware_key: requireHardwareKey } : {}),
-    ...(allowBiometric !== undefined
-      ? { allow_id_only_hardened: allowBiometric, allow_biometric: allowBiometric }
-      : {}),
+    ...(allowBiometric !== undefined ? { allow_biometric: allowBiometric } : {}),
     ...(biometricOnly !== undefined ? { biometric_only: biometricOnly } : {}),
     ...(allowedCountries ? { allowed_countries: allowedCountries } : {}),
+    ...(allowedPhysicalCountries ? { allowed_physical_countries: allowedPhysicalCountries } : {}),
     ...(emailPolicyHash !== undefined ? { email_policy_hash: emailPolicyHash } : {}),
     ...(minAge !== undefined ? { min_age: minAge } : {}),
     ...(requiredScopes ? { required_scopes: requiredScopes } : {}),
@@ -350,8 +370,7 @@ export function parseSdkPolicySnapshot(raw: unknown): SdkPolicySnapshot | null {
     return null;
   }
   const requireHardwareKey = raw.require_hardware_key === true;
-  const allowBiometric =
-    raw.allow_biometric === true || raw.allow_id_only_hardened === true;
+  const allowBiometric = raw.allow_biometric === true;
   const biometricOnly = raw.biometric_only === true;
   let allowedCountries: string[] | undefined;
   if (raw.allowed_countries !== undefined) {
@@ -359,9 +378,19 @@ export function parseSdkPolicySnapshot(raw: unknown): SdkPolicySnapshot | null {
     const cleanCountries = raw.allowed_countries
       .map((c) => c.trim().toUpperCase())
       .filter((c) => c === '*' || /^[A-Z]{2}$/.test(c));
-    if (cleanCountries.length > 0) {
-      allowedCountries = cleanCountries.includes('*') ? ['*'] : Array.from(new Set(cleanCountries));
-    }
+    allowedCountries = cleanCountries.includes('*')
+      ? ['*']
+      : Array.from(new Set(cleanCountries));
+  }
+  let allowedPhysicalCountries: string[] | undefined;
+  if (raw.allowed_physical_countries !== undefined) {
+    if (!isStringArray(raw.allowed_physical_countries)) return null;
+    const cleanPhysical = raw.allowed_physical_countries
+      .map((c) => c.trim().toUpperCase())
+      .filter((c) => c === '*' || /^[A-Z]{2}$/.test(c));
+    allowedPhysicalCountries = cleanPhysical.includes('*')
+      ? ['*']
+      : Array.from(new Set(cleanPhysical));
   }
   const emailPolicyHash =
     typeof raw.email_policy_hash === 'string' && raw.email_policy_hash.trim().length > 0
@@ -467,9 +496,10 @@ export function parseSdkPolicySnapshot(raw: unknown): SdkPolicySnapshot | null {
     gate_policy: raw.gate_policy,
     min_identity_strength: raw.min_identity_strength,
     ...(requireHardwareKey ? { require_hardware_key: true } : {}),
-    ...(allowBiometric ? { allow_id_only_hardened: true, allow_biometric: true } : {}),
+    ...(allowBiometric ? { allow_biometric: true } : {}),
     ...(biometricOnly ? { biometric_only: true } : {}),
     ...(allowedCountries ? { allowed_countries: allowedCountries } : {}),
+    ...(allowedPhysicalCountries ? { allowed_physical_countries: allowedPhysicalCountries } : {}),
     ...(emailPolicyHash ? { email_policy_hash: emailPolicyHash } : {}),
     ...(minAge !== null ? { min_age: minAge } : {}),
     ...(ageRequireId ? { age_require_id: true } : {}),

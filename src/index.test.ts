@@ -1371,7 +1371,7 @@ describe('@23pass/node Route Guard Middleware & Action Guard Verifier', () => {
       const body = (await forgedRes.response.json()) as { error?: string };
       expect(body.error).toBe('Missing pass_token');
     }
-    expect(seenSdkHeader).toBe('@23pass/node/2.6.0');
+    expect(seenSdkHeader).toBe('@23pass/node/2.7.0');
 
     // 2. Valid signed probe succeeds with cryptographic proof even in monitor mode
     const validChallenge = await createProbeChallenge(secretKey);
@@ -1386,7 +1386,7 @@ describe('@23pass/node Route Guard Middleware & Action Guard Verifier', () => {
       const body = (await probeRes.response.json()) as Record<string, unknown>;
       expect(body.ok).toBe(true);
       expect(body.sdk).toBe('@23pass/node');
-      expect(body.sdk_version).toBe('2.6.0');
+      expect(body.sdk_version).toBe('2.7.0');
       expect(body.site_key).toBe(siteKey);
       expect(body.mode).toBe('monitor');
       expect(body.policy_etag).toBe('"probe-etag-1"');
@@ -4233,7 +4233,7 @@ describe('@23pass/node Route Guard Middleware & Action Guard Verifier', () => {
       {
         userId: 'usr-brave-ios',
         tenantHostname: 'try23pass.com.au',
-        kycLane: 'default_id_hardened',
+        kycLane: 'default_id_biometric',
         kycStrength: 'standard',
         country: 'AU',
         issuer: authOrigin,
@@ -4379,7 +4379,7 @@ describe('@23pass/node Route Guard Middleware & Action Guard Verifier', () => {
           valid: true,
           user_id: 'usr-remote-brave',
           jti: 'jti-remote-brave',
-          kyc_lane: 'default_id_hardened',
+          kyc_lane: 'default_id_biometric',
           kyc_strength: 'standard',
           country: 'AU',
         });
@@ -4403,5 +4403,339 @@ describe('@23pass/node Route Guard Middleware & Action Guard Verifier', () => {
       expect(remoteBounce.response.status).toBe(200);
     }
     expect(remoteVerifyCalls).toBe(0);
+  });
+
+  it('revokes geo-bound sessions on Cloudflare Tor sentinel T1 (HIGH-06)', async () => {
+    const secretKey = 'sk_live_tor_t1_geojump_secret_key_1234';
+    const authOrigin = 'https://auth.23pass.com';
+    const nowSec = Math.floor(Date.now() / 1000);
+    const guard = new Pass23Guard({
+      siteKey: 'pk_live_tor_t1',
+      secretKey,
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      localOnly: true,
+      fallbackPolicy: {
+        hostname: 'vault.example.com.au',
+        mode: 'enforce',
+        route_strategy: 'protect_listed',
+        protected_routes: [{ pattern: '/account/*', methods: [], gate_policy: 'all_traffic' }],
+      },
+    });
+    const sessionCookie = await sealEdgeSessionToken(
+      {
+        iss: authOrigin,
+        sub: 'usr_tor_check',
+        aud: 'vault.example.com.au',
+        iat: nowSec - 30,
+        exp: nowSec + 3600,
+        jti: 'jti_tor_check',
+        kyc_verified: true,
+        kyc_lane: 'default_id_sms',
+        kyc_strength: 'standard',
+        country: 'AU',
+        session_country: 'AU',
+        token_use: 'session',
+      },
+      secretKey,
+    );
+
+    const auOk = await guard.evaluateRequest(
+      new Request('https://vault.example.com.au/account/profile', {
+        headers: {
+          Accept: 'application/json',
+          'CF-IPCountry': 'AU',
+          Cookie: `__Host-23pass_session=${sessionCookie}`,
+        },
+      }),
+    );
+    expect(auOk.action).toBe('allow');
+
+    // Replaying the exact same valid AU cookie over a Cloudflare Tor exit (CF-IPCountry: T1) MUST revoke!
+    const torBlocked = await guard.evaluateRequest(
+      new Request('https://vault.example.com.au/account/profile', {
+        headers: {
+          Accept: 'application/json',
+          'CF-IPCountry': 'T1',
+          Cookie: `__Host-23pass_session=${sessionCookie}`,
+        },
+      }),
+    );
+    expect(torBlocked.action).toBe('respond');
+    if (torBlocked.action === 'respond') {
+      expect(torBlocked.response.status).toBe(401);
+    }
+  });
+
+  it('separates allowed_physical_countries (IP geofence) from allowed_countries (document/ID policy) across site defaults, route overrides, and monitor mode', async () => {
+    const secretKey = 'sk_live_phys_country_guard_test_12345';
+    const authOrigin = 'https://auth.23pass.com';
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // 1. Default allowed_physical_countries (['*']) lets an AU-verified user travelling in Poland through!
+    const defaultGuard = new Pass23Guard({
+      siteKey: 'pk_live_phys_default',
+      secretKey,
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      localOnly: true,
+      fallbackPolicy: {
+        hostname: 'app.example.com.au',
+        mode: 'enforce',
+        route_strategy: 'protect_listed',
+        allowed_countries: ['AU'],
+        protected_routes: [{ pattern: '/account/*', methods: [], gate_policy: 'all_traffic' }],
+      },
+    });
+    const plTravelSession = await sealEdgeSessionToken(
+      {
+        iss: authOrigin,
+        sub: 'usr_au_traveller',
+        aud: 'app.example.com.au',
+        iat: nowSec - 30,
+        exp: nowSec + 3600,
+        jti: 'jti_au_traveller',
+        kyc_verified: true,
+        kyc_lane: 'default_id_sms',
+        kyc_strength: 'standard',
+        country: 'AU',
+        session_country: 'PL',
+        token_use: 'session',
+      },
+      secretKey,
+    );
+    const defaultAllow = await defaultGuard.evaluateRequest(
+      new Request('https://app.example.com.au/account/home', {
+        headers: {
+          Accept: 'application/json',
+          'CF-IPCountry': 'PL',
+          Cookie: `__Host-23pass_session=${plTravelSession}`,
+        },
+      }),
+    );
+    expect(defaultAllow.action).toBe('allow');
+
+    // 2. Site-level allowed_physical_countries: ['AU'] blocks PL with 403 physical_country_not_allowed,
+    //    while a route override ['AU', 'NZ'] allows NZ on that route!
+    const geofencedGuard = new Pass23Guard({
+      siteKey: 'pk_live_phys_geofence',
+      secretKey,
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      localOnly: true,
+      fallbackPolicy: {
+        hostname: 'app.example.com.au',
+        mode: 'enforce',
+        route_strategy: 'protect_listed',
+        allowed_countries: ['AU'],
+        allowed_physical_countries: ['AU'],
+        protected_routes: [
+          { pattern: '/au-only/*', methods: [], gate_policy: 'all_traffic' },
+          {
+            pattern: '/anz/*',
+            methods: [],
+            gate_policy: 'all_traffic',
+            allowed_physical_countries: ['AU', 'NZ'],
+          },
+        ],
+      },
+    });
+
+    const plBlocked = await geofencedGuard.evaluateRequest(
+      new Request('https://app.example.com.au/au-only/settings', {
+        headers: {
+          Accept: 'application/json',
+          'CF-IPCountry': 'PL',
+          Cookie: `__Host-23pass_session=${plTravelSession}`,
+        },
+      }),
+    );
+    expect(plBlocked.action).toBe('respond');
+    if (plBlocked.action === 'respond') {
+      expect(plBlocked.response.status).toBe(403);
+      const body = (await plBlocked.response.json()) as { error: string; country?: string };
+      expect(body.error).toBe('physical_country_not_allowed');
+      expect(body.country).toBe('PL');
+    }
+
+    const nzSession = await sealEdgeSessionToken(
+      {
+        iss: authOrigin,
+        sub: 'usr_au_in_nz',
+        aud: 'app.example.com.au',
+        iat: nowSec - 30,
+        exp: nowSec + 3600,
+        jti: 'jti_au_in_nz',
+        kyc_verified: true,
+        kyc_lane: 'default_id_sms',
+        kyc_strength: 'standard',
+        country: 'AU',
+        session_country: 'NZ',
+        token_use: 'session',
+      },
+      secretKey,
+    );
+    const nzAllowedOnAnz = await geofencedGuard.evaluateRequest(
+      new Request('https://app.example.com.au/anz/portal', {
+        headers: {
+          Accept: 'application/json',
+          'CF-IPCountry': 'NZ',
+          Cookie: `__Host-23pass_session=${nzSession}`,
+        },
+      }),
+    );
+    expect(nzAllowedOnAnz.action).toBe('allow');
+
+    const nzBlockedOnAuOnly = await geofencedGuard.evaluateRequest(
+      new Request('https://app.example.com.au/au-only/settings', {
+        headers: {
+          Accept: 'application/json',
+          'CF-IPCountry': 'NZ',
+          Cookie: `__Host-23pass_session=${nzSession}`,
+        },
+      }),
+    );
+    expect(nzBlockedOnAuOnly.action).toBe('respond');
+    if (nzBlockedOnAuOnly.action === 'respond') {
+      expect(nzBlockedOnAuOnly.response.status).toBe(403);
+    }
+
+    // 3. Monitor mode observes disallowed physical country without blocking
+    const monitorGuard = new Pass23Guard({
+      siteKey: 'pk_live_phys_monitor',
+      secretKey,
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      localOnly: true,
+      fallbackPolicy: {
+        hostname: 'app.example.com.au',
+        mode: 'monitor',
+        route_strategy: 'protect_listed',
+        allowed_physical_countries: ['AU'],
+        protected_routes: [{ pattern: '/au-only/*', methods: [], gate_policy: 'all_traffic' }],
+      },
+    });
+    const monitorRes = await monitorGuard.evaluateRequest(
+      new Request('https://app.example.com.au/au-only/settings', {
+        headers: { Accept: 'application/json', 'CF-IPCountry': 'PL' },
+      }),
+    );
+    expect(monitorRes.action).toBe('allow');
+    if (monitorRes.action === 'allow') {
+      expect(monitorRes.context.decision).toBe('monitor_would_gate');
+      expect(monitorRes.context.verified).toBe(false);
+    }
+  });
+
+  it('Internal Pentest #2 (HIGH-08, HIGH-09, MED-19): fails closed on disjoint allowed_countries and prevents Tor T1 geo-jump redirect loop', async () => {
+    const authOrigin = 'https://auth.23pass.com.au';
+    const secretKey = 'sk_live_pentest_v2_mw_secret_key';
+
+    // HIGH-08 & HIGH-09: Disjoint overlapping protected_routes allowed_countries (['AU'] vs ['NZ'])
+    // MUST intersect to empty [] (deny-all), NEVER silently fall back to ['AU'] or ['*']!
+    const disjointGuard = new Pass23Guard({
+      siteKey: 'pk_live_disjoint_v2',
+      secretKey,
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      localOnly: true,
+      fallbackPolicy: {
+        hostname: 'disjoint.example.com.au',
+        mode: 'enforce',
+        route_strategy: 'protect_listed',
+        allowed_countries: ['AU', 'NZ'],
+        protected_routes: [
+          { pattern: '/secure/*', methods: [], gate_policy: 'all_traffic', allowed_countries: ['AU'] },
+          { pattern: '/secure/vip/*', methods: [], gate_policy: 'all_traffic', allowed_countries: ['NZ'] },
+        ],
+      },
+    });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const auCookie = await sealEdgeSessionToken(
+      {
+        iss: authOrigin,
+        sub: 'usr_au_disjoint',
+        aud: 'disjoint.example.com.au',
+        iat: nowSec,
+        exp: nowSec + 3600,
+        jti: 'jti_au_disjoint',
+        kyc_verified: true,
+        kyc_lane: 'default_id_sms',
+        kyc_strength: 'standard',
+        country: 'AU',
+        session_country: 'AU',
+        token_use: 'session',
+      },
+      secretKey,
+    );
+    const disjointRes = await disjointGuard.evaluateRequest(
+      new Request('https://disjoint.example.com.au/secure/vip/panel', {
+        headers: {
+          Accept: 'application/json',
+          'CF-IPCountry': 'AU',
+          Cookie: `__Host-23pass_session=${auCookie}`,
+        },
+      }),
+    );
+    expect(disjointRes.action).toBe('respond');
+    if (disjointRes.action === 'respond') {
+      expect(disjointRes.response.status).toBe(401);
+    }
+
+    // MED-19: Verified user on Tor ('T1') retains T1 session_country without triggering an infinite geo-jump loop,
+    // while a cookie bound to 'AU' replayed from 'T1' is still revoked!
+    const torGuard = new Pass23Guard({
+      siteKey: 'pk_live_tor_v2',
+      secretKey,
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      localOnly: true,
+      fallbackPolicy: {
+        hostname: 'tor.example.com.au',
+        mode: 'enforce',
+        route_strategy: 'protect_all',
+        gate_policy: 'all_traffic',
+        allowed_countries: ['*'],
+      },
+    });
+    const torBoundCookie = await sealEdgeSessionToken(
+      {
+        iss: authOrigin,
+        sub: 'usr_tor_bound',
+        aud: 'tor.example.com.au',
+        iat: nowSec,
+        exp: nowSec + 3600,
+        jti: 'jti_tor_bound',
+        kyc_verified: true,
+        kyc_lane: 'default_id_sms',
+        kyc_strength: 'standard',
+        country: 'AU',
+        session_country: 'T1',
+        token_use: 'session',
+      },
+      secretKey,
+    );
+    const torAllow = await torGuard.evaluateRequest(
+      new Request('https://tor.example.com.au/dashboard', {
+        headers: {
+          Accept: 'text/html',
+          'CF-IPCountry': 'T1',
+          Cookie: `__Host-23pass_session=${torBoundCookie}`,
+        },
+      }),
+    );
+    expect(torAllow.action).toBe('allow');
+
+    // Replaying a T1-bound cookie from RU must STILL be revoked
+    const torReplayedFromRu = await torGuard.evaluateRequest(
+      new Request('https://tor.example.com.au/dashboard', {
+        headers: {
+          Accept: 'text/html',
+          'CF-IPCountry': 'RU',
+          Cookie: `__Host-23pass_session=${torBoundCookie}`,
+        },
+      }),
+    );
+    expect(torReplayedFromRu.action).toBe('respond');
   });
 });

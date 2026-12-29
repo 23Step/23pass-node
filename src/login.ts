@@ -75,12 +75,12 @@ export interface Pass23LoginClaims {
   acr?: string;
   amr: string[];
   kyc_verified: boolean;
-  kyc_strength: KycStrength;
+  kyc_strength: KycStrength | 'none';
   records_match_status?: RecordsMatchStatus;
   /** True strictly when authenticated with a verified non-exportable FIDO2 physical security key (AAL3). */
   hardware_key_verified?: boolean;
   kyc_lane: string;
-  country: string;
+  country?: string;
   verified_factors: string[];
   /** Additive verified email address (present only when `email` scope was requested and consented). */
   email?: string;
@@ -262,6 +262,7 @@ async function fetchWithTimeout(
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   try {
     return await fetchImpl(url, {
+      redirect: 'manual',
       ...init,
       ...(controller ? { signal: controller.signal } : {}),
     });
@@ -522,14 +523,17 @@ export async function verifyPass23LoginIdToken(
     throw new Error('23Pass Login id_token is not kyc_verified');
   }
 
-  const kycStrength = normalizeKycStrength(
-    typeof payload.kyc_strength === 'string' ? payload.kyc_strength : undefined,
-    'lite',
-  );
+  const kycVerified = payload.kyc_verified === true;
+  const kycStrength: KycStrength | 'none' = !kycVerified
+    ? 'none'
+    : normalizeKycStrength(
+        typeof payload.kyc_strength === 'string' ? payload.kyc_strength : undefined,
+        'lite',
+      );
   if (
     options.minStrength &&
-    !(isIdpOnlySso && payload.kyc_verified !== true) &&
-    !satisfiesIdentityStrength(kycStrength, options.minStrength)
+    !(isIdpOnlySso && !kycVerified) &&
+    (kycStrength === 'none' || !satisfiesIdentityStrength(kycStrength, options.minStrength))
   ) {
     throw new Error(
       `23Pass Login assurance strength "${kycStrength}" does not meet required "${options.minStrength}"`,
@@ -584,7 +588,11 @@ export async function verifyPass23LoginIdToken(
       ? { hardware_key_verified: hardwareKeyVerified }
       : {}),
     kyc_lane: typeof payload.kyc_lane === 'string' ? payload.kyc_lane : 'default_id_sms',
-    country: typeof payload.country === 'string' ? payload.country : 'AU',
+    ...(typeof payload.country === 'string' && payload.country.trim()
+      ? { country: payload.country.trim() }
+      : kycVerified
+        ? { country: 'AU' }
+        : {}),
     verified_factors: Array.isArray(payload.verified_factors)
       ? payload.verified_factors.filter((x): x is string => typeof x === 'string')
       : [],
@@ -650,6 +658,7 @@ export async function exchangePass23LoginCode(
       method: 'POST',
       headers,
       body: body.toString(),
+      redirect: 'manual',
     },
     timeoutMs,
     fetchImpl,

@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.7.0 — 2026-12-29
+
+- **Separate Physical IP & Document Country Filters:** Added `allowed_physical_countries` (`allowedPhysicalCountries`) across Site Guard policy/route rules and 23Pass Identity sessions, cleanly separated from `allowed_countries` (accepted government ID issuing countries), with fail-closed deny-all handling for explicit empty/disjoint rule intersections.
+- **23AML / DVS / Medicare & ImmiCard Readiness:** Added `au_immicard` and `global_passport` Identity document types, `requireMedicare` / `medicare_check`, `maxIdAgeDays`, IVS Act 2023 `dvsConsent` & `consent_attestation`, `disclosedClaimsTtlMinutes`, `signed_evidence_jwt`, `delegated_dvs_agent_name`, and `austrac_enrolment_id` support.
+- **Strictly Scope-Gated Identity Reports:** Updated `Pass23IdentityVerificationReport` so `country` and `is_au_vpn` are returned only when `location:country` is requested, and `identity_country` is returned only when an identity/document country scope is requested.
+- **Biometric Standardization:** Standardized legacy `default_id_hardened` / `allow_id_only_hardened` onto `default_id_biometric` / `allow_biometric`.
+- **Security hardening (Internal Pentest #1 & #2):**
+  - Preserved `rawPathname` across Hono middleware and `evaluateRequest()` against encoded dot-segment route bypasses.
+  - Preserved Cloudflare Tor sentinel `'T1'` in geo resolution and `session_country` cookie sealing so Tor-to-clearnet replays trigger geo-jump revocation.
+  - Enforced `X-Forwarded-Host` origin pinning against the site's registered policy hostname even when `trustForwardedHost` is enabled.
+  - Capped parsed `X-23Pass-Signature` `v1` webhook signatures (supporting zero-downtime dual-signed webhook secret rotation without DoS risk), propagated `email_verified` / `email_policy_hash` callback claims, guarded missing `user_id` callback responses, and failed closed on missing callback state cookies before remote `/api/v1/verify` redemption.
+  - Upgraded `@noble/post-quantum` to `^0.8.1`.
+
 ## 2.6.0 — 2026-12-26
 
 - Added dual ESM + CommonJS builds (`exports` with `import` and `require` conditions) and `sideEffects: false` for seamless Node16/NodeNext/Bundler/CommonJS consumption.

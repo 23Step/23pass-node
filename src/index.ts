@@ -223,6 +223,7 @@ export {
   type ListPlatformCustomerOrgsOptions,
   type ListPlatformCustomerOrgsResponse,
   type Pass23IdentityDocumentType,
+  type Pass23IdentityDvsConsent,
   type Pass23IdentitySession,
   type Pass23IdentitySessionOptions,
   type Pass23IdentitySessionStatus,
@@ -250,6 +251,10 @@ export interface Pass23FallbackPolicy {
   gate_policy?: GatePolicy;
   min_identity_strength?: KycStrength;
   require_hardware_key?: boolean;
+  /** Optional site-level accepted ID/document ISO-2 country filter (`['AU']`, `['*']`, etc.). */
+  allowed_countries?: string[];
+  /** Optional site-level allowed physical/IP location ISO-2 country filter (`['*']` default, `['AU']`, etc.). */
+  allowed_physical_countries?: string[];
   /** Optional site-level default minimum age (`1..120`, or `null` when disabled). */
   min_age?: number | null;
   /** When true, Lite (SMS/Bank) mode is disabled and age checks strictly require Photo ID (`age:<N>+`). */
@@ -632,7 +637,15 @@ function resolveEffectiveRequestUrl(
   if (rawForwardedHost && isSafeHostHeader(rawForwardedHost)) {
     if (trustForwardedHost) {
       // Never allow forwarded headers to downgrade a non-local production tenant to localhost
-      if (!isPolicyNonLocal || !isLocalHostname(rawForwardedHost)) {
+      // or redirect to a completely unrelated host when a canonical non-local policyHostname is known.
+      const normFwd = normalizeHostname(rawForwardedHost);
+      const normPolicy = policyHostname ? normalizeHostname(policyHostname) : '';
+      const matchesPolicyOrSubdomain =
+        !isPolicyNonLocal ||
+        normFwd === normPolicy ||
+        normFwd.replace(/^www\./, '') === normPolicy.replace(/^www\./, '') ||
+        normFwd.endsWith(`.${normPolicy}`);
+      if ((!isPolicyNonLocal || !isLocalHostname(rawForwardedHost)) && matchesPolicyOrSubdomain) {
         url.host = rawForwardedHost;
         trustedHostApplied = true;
       }
@@ -667,7 +680,7 @@ function isInteractiveSessionLane(
 ): lane is
   | 'default_id_sms'
   | 'default_id_bank'
-  | 'default_id_hardened'
+  | 'default_id_biometric'
   | 'lite_sms'
   | 'lite_bank'
   | 'strong_id_sms_bank' {
@@ -682,7 +695,8 @@ function isBreakGlassSessionLane(
 
 function readValidIsoCountry(raw: string | null | undefined): string | null {
   const normalized = (raw ?? '').trim().toUpperCase();
-  return /^[A-Z]{2}$/.test(normalized) ? normalized : null;
+  // HIGH-06: Preserve Cloudflare Tor sentinel `'T1'` so Tor replay triggers geo-jump revocation.
+  return /^(?:[A-Z]{2}|T1)$/.test(normalized) ? normalized : null;
 }
 
 function extractClientGeo(
@@ -854,6 +868,13 @@ function buildSnapshotFromFallback(
     gate_policy: fallback.gate_policy ?? 'foreign_only',
     min_identity_strength: fallback.min_identity_strength ?? 'standard',
     ...(fallback.require_hardware_key ? { require_hardware_key: true } : {}),
+    ...(Array.isArray(fallback.allowed_countries) && fallback.allowed_countries.length > 0
+      ? { allowed_countries: fallback.allowed_countries }
+      : {}),
+    ...(Array.isArray(fallback.allowed_physical_countries) &&
+    fallback.allowed_physical_countries.length > 0
+      ? { allowed_physical_countries: fallback.allowed_physical_countries }
+      : {}),
     ...(validMinAge !== null ? { min_age: validMinAge } : {}),
     ...(fallback.age_require_id ? { age_require_id: true } : {}),
     session_ttl_days: fallback.session_ttl_days ?? DEFAULT_SESSION_TTL_DAYS,
@@ -1770,6 +1791,7 @@ export class Pass23Guard {
     effectiveAsn: number | null;
     isAuVpn: boolean;
     geoLookupFailedClosed: boolean;
+    edgeGeoLookupErrored: boolean;
   }> {
     const snap = policy.snapshot;
     let resolvedCountry = geo.country;
@@ -1777,6 +1799,7 @@ export class Pass23Guard {
     const resolvedAsns = [...geo.asns];
     let edgeIsAuVpn = geo.edgeHeaderAuVpn;
     let geoLookupFailedClosed = false;
+    let edgeGeoLookupErrored = false;
 
     const isPinnedCdn =
       trustedGeoProvider === 'cloudflare' ||
@@ -1823,6 +1846,9 @@ export class Pass23Guard {
         // (and on pinned CDNs when failClosedOnGeoLookupError is explicitly opted in).
         resolvedCountry = 'XX';
         geoLookupFailedClosed = true;
+        if (trustedGeoProvider === 'edge' || trustedGeoProvider === 'auto') {
+          edgeGeoLookupErrored = true;
+        }
       }
     }
 
@@ -1856,6 +1882,7 @@ export class Pass23Guard {
       effectiveAsn,
       isAuVpn,
       geoLookupFailedClosed,
+      edgeGeoLookupErrored,
     };
   }
 
@@ -2108,6 +2135,12 @@ export class Pass23Guard {
         ...(remote.hardware_key_verified === true && !isRemoteBreakGlassUnverified
           ? { hwk: true }
           : {}),
+        ...(remote.email_verified === true && !isRemoteBreakGlassUnverified
+          ? { email_verified: true }
+          : {}),
+        ...(remote.email_policy_hash && !isRemoteBreakGlassUnverified
+          ? { email_policy_hash: remote.email_policy_hash }
+          : {}),
         ...(Array.isArray(remote.scopes) && remote.scopes.length > 0 && !isRemoteBreakGlassUnverified
           ? { scopes: remote.scopes }
           : {}),
@@ -2182,10 +2215,12 @@ export class Pass23Guard {
       typeof claims.iat === 'number' && Number.isFinite(claims.iat) && claims.iat > 0
         ? Math.min(Math.floor(claims.iat), nowSec)
         : nowSec;
+    // MED-19: Preserve Tor sentinel `'T1'` when sealing `session_country` so Tor-minted cookies
+    // remain bound to Tor and cannot silently evade Tor -> clearnet geo-jump detection.
     const verifiedSessionCountry =
       !callbackGeo.resolvedGeoConflict &&
       callbackGeo.resolvedCountry !== 'XX' &&
-      /^[A-Z]{2}$/.test(callbackGeo.resolvedCountry)
+      /^(?:[A-Z]{2}|T1)$/.test(callbackGeo.resolvedCountry)
         ? callbackGeo.resolvedCountry
         : undefined;
     const sessionClaims: Pass23EdgeJwtClaims = {
@@ -2747,12 +2782,19 @@ export class Pass23Guard {
       matchedRule?.require_hardware_key !== undefined
         ? Boolean(matchedRule.require_hardware_key)
         : Boolean(snap.require_hardware_key);
-    const effectiveAllowedCountries: string[] =
-      Array.isArray(matchedRule?.allowed_countries) && matchedRule.allowed_countries.length > 0
-        ? matchedRule.allowed_countries
-        : Array.isArray(snap.allowed_countries) && snap.allowed_countries.length > 0
-          ? snap.allowed_countries
-          : ['AU'];
+    // HIGH-09: Honor explicit empty arrays `[]` from disjoint overlapping rules as fail-closed deny-all.
+    const effectiveAllowedCountries: string[] = Array.isArray(matchedRule?.allowed_countries)
+      ? matchedRule.allowed_countries
+      : Array.isArray(snap.allowed_countries)
+        ? snap.allowed_countries
+        : ['AU'];
+    const effectiveAllowedPhysicalCountries: string[] = Array.isArray(
+      matchedRule?.allowed_physical_countries,
+    )
+      ? matchedRule.allowed_physical_countries
+      : Array.isArray(snap.allowed_physical_countries)
+        ? snap.allowed_physical_countries
+        : ['*'];
     const effectiveEmailPolicyHash: string | null =
       matchedRule?.email_policy_hash !== undefined
         ? (matchedRule.email_policy_hash ?? null)
@@ -2793,8 +2835,14 @@ export class Pass23Guard {
     //    spoofed `CF-IPCountry: AU` / `X-23Pass-CF-ASN` headers on bare servers & proxies.
     //  - Pinned CDN (`'cloudflare' | 'vercel' | 'cloudfront' | 'gcp'`): enriches missing ASN only
     //    when CDN reports `AU` and `block_au_vpns` is enabled (non-AU traffic pays 0 lookups).
-    const { resolvedCountry, resolvedGeoConflict, effectiveAsn, isAuVpn, geoLookupFailedClosed } =
-      await this.resolveEffectiveGeo(
+    const {
+      resolvedCountry,
+      resolvedGeoConflict,
+      effectiveAsn,
+      isAuVpn,
+      geoLookupFailedClosed,
+      edgeGeoLookupErrored,
+    } = await this.resolveEffectiveGeo(
         geo,
         policy,
         trustedGeoProvider,
@@ -2802,6 +2850,53 @@ export class Pass23Guard {
         options?.waitUntil,
       );
     meta.country = resolvedCountry;
+
+    // 3d. Physical Country (IP Geo) allowlist enforcement (independent of ID/document country).
+    // Default `['*']` allows all physical locations; when restricted (e.g. `['AU']`), block
+    // disallowed or unverified physical locations in enforce mode (observe in monitor mode).
+    const physicalCountryRestricted = !effectiveAllowedPhysicalCountries.includes('*');
+    const physicalCountryAllowed =
+      !physicalCountryRestricted ||
+      (!resolvedGeoConflict &&
+        /^[A-Z]{2}$/.test(resolvedCountry) &&
+        resolvedCountry !== 'XX' &&
+        effectiveAllowedPhysicalCountries.includes(resolvedCountry));
+    if (!physicalCountryAllowed) {
+      meta.reason = 'foreign';
+      if (snap.mode === 'monitor') {
+        return {
+          action: 'allow',
+          context: {
+            verified: false,
+            decision: 'monitor_would_gate',
+            country: resolvedCountry,
+            asn: effectiveAsn,
+            route: routeLabel,
+            ...(effectiveFailOpen ? { failOpenState: 'standby' as const } : {}),
+          },
+        };
+      }
+      const allowedLabel = effectiveAllowedPhysicalCountries.join(', ');
+      return {
+        action: 'respond',
+        response: new Response(
+          JSON.stringify({
+            error: 'physical_country_not_allowed',
+            message: `Physical location (${resolvedCountry}) is not permitted by this ${matchedRule ? 'route' : 'site'} (allowed: ${allowedLabel || 'none'}).`,
+            allowed_physical_countries: effectiveAllowedPhysicalCountries,
+            country: resolvedCountry,
+          }),
+          {
+            status: 403,
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Cache-Control': 'no-store',
+              'X-23Pass-Block-Reason': 'physical_country_not_allowed',
+            },
+          },
+        ),
+      };
+    }
 
     // 4. Local <0.1 ms session check: Header token (`X-23Pass-Token` / `Authorization: Bearer`)
     //    or `v2pqc.` AES-256-GCM cookie (both with instant geo-jump & AU-VPN revocation!)
@@ -2825,11 +2920,18 @@ export class Pass23Guard {
       }
       const boundCountry = claims.session_country ?? claims.country;
       const boundOnAuVpn = claims.session_au_vpn === true;
+      // HIGH-06 & MED-19: Treat Cloudflare Tor (`'T1'`) as a geo-jump whenever `boundCountry !== 'T1'`
+      // (while allowing legitimate Tor-bound sessions to continue on Tor without infinite loops),
+      // and fail closed on unpinned edge geo lookup outages.
       const jumpedGeo =
         resolvedGeoConflict ||
+        (boundCountry !== 'XX' && edgeGeoLookupErrored) ||
+        (boundCountry !== 'XX' && boundCountry !== 'T1' && resolvedCountry === 'T1') ||
+        (boundCountry === 'T1' && resolvedCountry !== 'XX' && resolvedCountry !== 'T1') ||
         (boundCountry === 'AU'
           ? (resolvedCountry !== 'XX' && resolvedCountry !== 'AU') || (!boundOnAuVpn && isAuVpn)
           : boundCountry !== 'XX' &&
+            boundCountry !== 'T1' &&
             resolvedCountry !== 'XX' &&
             resolvedCountry !== boundCountry &&
             !(resolvedCountry === 'AU' && !isAuVpn));
@@ -3500,13 +3602,20 @@ export function createHonoMiddleware<Env = unknown>(
     } catch {
       // Hono's `c.executionCtx` getter throws in non-Workers runtimes (Node.js/Bun/Deno)
     }
-    const envIncoming = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)
-      ?.incoming;
+    const envIncoming = (
+      c.env as { incoming?: { url?: string; socket?: { remoteAddress?: string } } } | undefined
+    )?.incoming;
     const peerIp =
       typeof envIncoming?.socket?.remoteAddress === 'string'
         ? envIncoming.socket.remoteAddress
         : undefined;
-    const result = await guard.evaluateRequest(c.req.raw, { waitUntil, peerIp });
+    // HIGH-07: Extract raw unnormalized pathname from Node `IncomingMessage.url` before
+    // WHATWG `new Request()` normalization collapses dot-segments / percent-encoded traversal.
+    const rawPathname =
+      typeof envIncoming?.url === 'string' && envIncoming.url.length > 0
+        ? envIncoming.url.split(/[?#]/, 1)[0] || '/'
+        : undefined;
+    const result = await guard.evaluateRequest(c.req.raw, { waitUntil, peerIp, rawPathname });
     if (result.action === 'respond') {
       return result.response;
     }

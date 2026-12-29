@@ -222,7 +222,7 @@ function validateClaims(
   if (
     payload.kyc_lane !== 'default_id_sms' &&
     payload.kyc_lane !== 'default_id_bank' &&
-    payload.kyc_lane !== 'default_id_hardened' &&
+    payload.kyc_lane !== 'default_id_biometric' &&
     payload.kyc_lane !== 'lite_sms' &&
     payload.kyc_lane !== 'lite_bank' &&
     payload.kyc_lane !== 'strong_id_sms_bank' &&
@@ -726,7 +726,7 @@ export async function sealEdgeSessionToken(
   if (typeof claims.break_glass_code === 'string' && claims.break_glass_code.trim().length > 0) {
     compactPayload.break_glass_code = claims.break_glass_code.trim().slice(0, 48);
   }
-  if (claims.session_country && /^[A-Z]{2}$/.test(claims.session_country)) {
+  if (claims.session_country && /^(?:[A-Z]{2}|T1)$/.test(claims.session_country)) {
     compactPayload.session_country = claims.session_country;
   }
   if (claims.session_au_vpn === true) {
@@ -839,7 +839,7 @@ export async function unsealEdgeSessionToken(
   if (
     payload.kyc_lane !== 'default_id_sms' &&
     payload.kyc_lane !== 'default_id_bank' &&
-    payload.kyc_lane !== 'default_id_hardened' &&
+    payload.kyc_lane !== 'default_id_biometric' &&
     payload.kyc_lane !== 'lite_sms' &&
     payload.kyc_lane !== 'lite_bank' &&
     payload.kyc_lane !== 'strong_id_sms_bank' &&
@@ -990,7 +990,7 @@ export async function unsealEdgeSessionToken(
   }
 
   const parsedSessionCountry =
-    typeof payload.session_country === 'string' && /^[A-Z]{2}$/.test(payload.session_country)
+    typeof payload.session_country === 'string' && /^(?:[A-Z]{2}|T1)$/.test(payload.session_country)
       ? payload.session_country
       : undefined;
   const parsedSessionAuVpn = payload.session_au_vpn === true;
@@ -1268,7 +1268,9 @@ export async function verifyPass23WebhookSignature(
         timestamp = parsed;
       }
     } else if (key === 'v1' && /^[0-9a-f]{64}$/i.test(val)) {
-      v1Signatures.push(val.toLowerCase());
+      if (v1Signatures.length < 8) {
+        v1Signatures.push(val.toLowerCase());
+      }
     }
   }
 
@@ -1278,7 +1280,7 @@ export async function verifyPass23WebhookSignature(
 
   const now = options.nowUnixSeconds ?? Math.floor(Date.now() / 1000);
   const tolerance = options.toleranceSeconds ?? 300;
-  if (tolerance >= 0 && Math.abs(now - timestamp) > tolerance) {
+  if (!Number.isFinite(tolerance) || tolerance < 0 || Math.abs(now - timestamp) > tolerance) {
     return { valid: false, timestamp, reason: 'timestamp_out_of_tolerance' };
   }
 
