@@ -128,6 +128,28 @@ describe('@23pass/node — 23Pass Identity API & Webhook helpers', () => {
     });
     expect(stale.valid).toBe(false);
     expect(stale.reason).toBe('timestamp_out_of_tolerance');
+
+    // LOW-13: Cap v1= signature parts at 8 (9th valid signature is ignored to bound work)
+    const validHex = sig.split('v1=')[1]!;
+    const decoyHex = '0'.repeat(64);
+    const eightDecoysThenValid = `t=${now},${Array.from({ length: 8 }, () => `v1=${decoyHex}`).join(',')},v1=${validHex}`;
+    const cappedRes = await verify23PassWebhookSignature({
+      rawBody,
+      signatureHeader: eightDecoysThenValid,
+      webhookSecret: secret,
+      nowUnixSeconds: now + 15,
+    });
+    expect(cappedRes.valid).toBe(false);
+    expect(cappedRes.reason).toBe('signature_mismatch');
+
+    const sevenDecoysThenValid = `t=${now},${Array.from({ length: 7 }, () => `v1=${decoyHex}`).join(',')},v1=${validHex}`;
+    const withinCapRes = await verify23PassWebhookSignature({
+      rawBody,
+      signatureHeader: sevenDecoysThenValid,
+      webhookSecret: secret,
+      nowUnixSeconds: now + 15,
+    });
+    expect(withinCapRes.valid).toBe(true);
   });
 
   it('rejects insecure or credential-bearing apiOrigin URLs and normalizes trailing slashes linearly', async () => {

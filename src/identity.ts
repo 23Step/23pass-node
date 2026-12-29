@@ -708,7 +708,9 @@ export async function verify23PassWebhookSignature(
         if (Number.isSafeInteger(parsed) && parsed > 0) timestamp = parsed;
       }
     } else if (k === 'v1' && /^[0-9a-f]{64}$/i.test(v)) {
-      signatures.push(v.toLowerCase());
+      if (signatures.length < 8) {
+        signatures.push(v.toLowerCase());
+      }
     }
   }
 

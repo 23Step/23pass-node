@@ -445,6 +445,12 @@ const UNAUTH_ACTION_RANK: Record<UnauthAction, number> = {
 };
 
 /**
+ * Unsatisfiable sentinel digest set by `mergeProtectedRouteRules` when overlapping matched
+ * protected routes require distinct non-null `email_policy_hash` policies (MED-18 fail-closed).
+ */
+export const CONFLICTING_EMAIL_POLICY_HASH_SENTINEL = '__pass23_conflicting_email_policy__';
+
+/**
  * Merges multiple matched `ProtectedRouteRule` entries using strictest-wins semantics
  * so an overlapping weaker rule can never downgrade a stricter matched rule.
  */
@@ -472,16 +478,16 @@ export function mergeProtectedRouteRules(
   );
   const defaultHwk = policyDefaults.require_hardware_key === true;
   const defaultBiometricOnly = policyDefaults.biometric_only === true;
-  const defaultCountries =
-    Array.isArray(policyDefaults.allowed_countries) && policyDefaults.allowed_countries.length > 0
-      ? policyDefaults.allowed_countries
-      : ['AU'];
-  const defaultPhysicalCountries =
-    Array.isArray(policyDefaults.allowed_physical_countries) &&
-    policyDefaults.allowed_physical_countries.length > 0
-      ? policyDefaults.allowed_physical_countries
-      : ['*'];
-  const defaultEmailHash = policyDefaults.email_policy_hash ?? null;
+  const defaultCountries = Array.isArray(policyDefaults.allowed_countries)
+    ? policyDefaults.allowed_countries
+    : ['AU'];
+  const defaultPhysicalCountries = Array.isArray(policyDefaults.allowed_physical_countries)
+    ? policyDefaults.allowed_physical_countries
+    : ['*'];
+  const defaultEmailHash =
+    typeof policyDefaults.email_policy_hash === 'string' && policyDefaults.email_policy_hash.trim()
+      ? policyDefaults.email_policy_hash.trim()
+      : null;
   const defaultMinAge =
     typeof policyDefaults.min_age === 'number' &&
     Number.isInteger(policyDefaults.min_age) &&
@@ -560,10 +566,20 @@ export function mergeProtectedRouteRules(
       mergedPhysicalCountries = physIntersection;
     }
 
-    const effEmailHash =
+    const rawEffEmailHash =
       rule.email_policy_hash !== undefined ? (rule.email_policy_hash ?? null) : defaultEmailHash;
+    const effEmailHash =
+      typeof rawEffEmailHash === 'string' && rawEffEmailHash.trim()
+        ? rawEffEmailHash.trim()
+        : null;
     if (effEmailHash) {
-      mergedEmailHash = effEmailHash;
+      if (mergedEmailHash === null) {
+        mergedEmailHash = effEmailHash;
+      } else if (mergedEmailHash !== effEmailHash) {
+        // MED-18: Fail closed when overlapping matched rules carry distinct email_policy_hash digests
+        // instead of silently overwriting or dropping one policy.
+        mergedEmailHash = CONFLICTING_EMAIL_POLICY_HASH_SENTINEL;
+      }
     }
 
     if (Array.isArray(rule.required_scopes)) {

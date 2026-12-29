@@ -4738,4 +4738,476 @@ describe('@23pass/node Route Guard Middleware & Action Guard Verifier', () => {
     );
     expect(torReplayedFromRu.action).toBe('respond');
   });
+
+  it('Internal Pentest #3 (HIGH-13): blocks Hono & Express route guard bypass via absolute-form request targets and percent-encoded paths', async () => {
+    const authOrigin = 'https://auth.23pass.com.au';
+    const secretKey = 'sk_live_pentest_v3_high13_secret';
+    const fallbackPolicy = {
+      hostname: 'shop.example.com.au',
+      mode: 'enforce' as const,
+      route_strategy: 'protect_listed' as const,
+      protected_routes: [
+        { pattern: '/admin/*', methods: [], gate_policy: 'all_traffic' as const, unauth_action: 'block_403' as const },
+      ],
+      bypass_paths: ['/public/*'],
+    };
+
+    // 1. Hono middleware with Node `env.incoming.url` containing absolute-form + percent-encoded / traversal paths
+    const honoMw = createHonoMiddleware({
+      siteKey: 'pk_live_hono_high13',
+      secretKey,
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      localOnly: true,
+      fallbackPolicy,
+    });
+
+    for (const rawIncomingUrl of [
+      'http://shop.example.com.au/%61dmin/users',
+      'HTTPS://SHOP.EXAMPLE.COM.AU:443/public/../%61dmin/settings?x=1#frag',
+      'http://shop.example.com.au/admin/..;x/panel#hash',
+      'http://shop.example.com.au\\admin\\secret',
+    ]) {
+      let nextCalled = false;
+      const webUrl = rawIncomingUrl.startsWith('http')
+        ? rawIncomingUrl.replace(/\\+/g, '/').split('#', 1)[0]!
+        : `https://shop.example.com.au${rawIncomingUrl}`;
+      const res = await honoMw(
+        {
+          req: {
+            raw: new Request(webUrl, {
+              headers: { Accept: 'application/json', 'CF-IPCountry': 'AU' },
+            }),
+          },
+          env: { incoming: { url: rawIncomingUrl } },
+        },
+        async () => {
+          nextCalled = true;
+        },
+      );
+      expect(nextCalled).toBe(false);
+      expect(res).toBeInstanceOf(Response);
+      expect((res as Response).status).toBe(403);
+    }
+
+    // 2. Express middleware with absolute-form + percent-encoded `req.originalUrl` (must NOT throw TypeError or bypass!)
+    const expressMw = createExpressMiddleware({
+      siteKey: 'pk_live_express_high13',
+      secretKey,
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      localOnly: true,
+      fallbackPolicy,
+    });
+
+    for (const originalUrl of [
+      'http://shop.example.com.au/%61dmin/users?role=root#frag',
+      'HTTPS://shop.example.com.au/public/../%61dmin/billing',
+      'http://shop.example.com.au/admin/..;x/panel',
+    ]) {
+      let nextErr: unknown = 'not-called';
+      let endedBody = '';
+      const headersOut = new Map<string, string | string[]>();
+      const resMock = {
+        statusCode: 200,
+        getHeader(name: string) {
+          return headersOut.get(name.toLowerCase());
+        },
+        setHeader(name: string, value: string | string[]) {
+          headersOut.set(name.toLowerCase(), value);
+        },
+        end(body?: string) {
+          endedBody = body ?? '';
+        },
+      };
+      await expressMw(
+        {
+          method: 'GET',
+          originalUrl,
+          protocol: 'https',
+          headers: { host: 'shop.example.com.au', accept: 'application/json', 'cf-ipcountry': 'AU' },
+        },
+        resMock,
+        (err?: unknown) => {
+          nextErr = err;
+        },
+      );
+      expect(nextErr).toBe('not-called');
+      expect(resMock.statusCode).toBe(403);
+      expect(endedBody).toContain('23pass');
+    }
+  });
+
+  it('Internal Pentest #3 (HIGH-14 & MED-18): fails closed on explicit empty country arrays and conflicting overlapping email_policy_hash', async () => {
+    const authOrigin = 'https://auth.23pass.com.au';
+    const secretKey = 'sk_live_pentest_v3_high14_med18';
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // HIGH-14: Site-level explicit allowed_countries: [] and allowed_physical_countries: [] in fallbackPolicy fail closed
+    const emptyCountryGuard = new Pass23Guard({
+      siteKey: 'pk_live_empty_countries',
+      secretKey,
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      localOnly: true,
+      fallbackPolicy: {
+        hostname: 'locked.example.com.au',
+        mode: 'enforce',
+        route_strategy: 'protect_all',
+        gate_policy: 'all_traffic',
+        allowed_countries: [],
+      },
+    });
+    const auCookieLocked = await sealEdgeSessionToken(
+      {
+        iss: authOrigin,
+        sub: 'usr_au_locked',
+        aud: 'locked.example.com.au',
+        iat: nowSec,
+        exp: nowSec + 3600,
+        jti: 'jti_au_locked',
+        kyc_verified: true,
+        kyc_lane: 'default_id_sms',
+        kyc_strength: 'standard',
+        country: 'AU',
+        session_country: 'AU',
+        token_use: 'session',
+      },
+      secretKey,
+    );
+    const emptyCountryRes = await emptyCountryGuard.evaluateRequest(
+      new Request('https://locked.example.com.au/vault', {
+        headers: {
+          Accept: 'application/json',
+          'CF-IPCountry': 'AU',
+          Cookie: `__Host-23pass_session=${auCookieLocked}`,
+        },
+      }),
+    );
+    expect(emptyCountryRes.action).toBe('respond');
+    if (emptyCountryRes.action === 'respond') {
+      expect(emptyCountryRes.response.status).toBe(401);
+    }
+
+    const emptyPhysGuard = new Pass23Guard({
+      siteKey: 'pk_live_empty_phys',
+      secretKey,
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      localOnly: true,
+      fallbackPolicy: {
+        hostname: 'locked.example.com.au',
+        mode: 'enforce',
+        route_strategy: 'protect_listed',
+        gate_policy: 'foreign_only',
+        allowed_physical_countries: [],
+        protected_routes: [
+          { pattern: '/a/*', methods: [], gate_policy: 'foreign_only' },
+          { pattern: '/a/b/*', methods: [], gate_policy: 'foreign_only' },
+        ],
+      },
+    });
+    const emptyPhysRes = await emptyPhysGuard.evaluateRequest(
+      new Request('https://locked.example.com.au/a/b/doc', {
+        headers: { Accept: 'application/json', 'CF-IPCountry': 'AU' },
+      }),
+    );
+    expect(emptyPhysRes.action).toBe('respond');
+    if (emptyPhysRes.action === 'respond') {
+      expect(emptyPhysRes.response.status).toBe(403);
+      expect(await emptyPhysRes.response.json()).toMatchObject({ error: 'physical_country_not_allowed' });
+    }
+
+    // MED-18: Overlapping protected routes with distinct email_policy_hash fail closed; identical hashes deduplicate cleanly
+    const hashA = 'a'.repeat(64);
+    const hashB = 'b'.repeat(64);
+    const emailConflictGuard = new Pass23Guard({
+      siteKey: 'pk_live_email_conflict',
+      secretKey,
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      localOnly: true,
+      fallbackPolicy: {
+        hostname: 'corp.example.com.au',
+        mode: 'enforce',
+        route_strategy: 'protect_listed',
+        gate_policy: 'foreign_only',
+        protected_routes: [
+          { pattern: '/docs/*', methods: [], gate_policy: 'foreign_only', email_policy_hash: hashA },
+          { pattern: '/docs/finance/*', methods: [], gate_policy: 'foreign_only', email_policy_hash: hashB },
+          { pattern: '/docs/same/*', methods: [], gate_policy: 'foreign_only', email_policy_hash: hashA },
+        ],
+      },
+    });
+
+    const cookieHashA = await sealEdgeSessionToken(
+      {
+        iss: authOrigin,
+        sub: 'usr_hash_a',
+        aud: 'corp.example.com.au',
+        iat: nowSec,
+        exp: nowSec + 3600,
+        jti: 'jti_hash_a',
+        kyc_verified: true,
+        kyc_lane: 'default_id_sms',
+        kyc_strength: 'standard',
+        country: 'AU',
+        session_country: 'AU',
+        email_policy_hash: hashA,
+        token_use: 'session',
+      },
+      secretKey,
+    );
+    const cookieHashB = await sealEdgeSessionToken(
+      {
+        iss: authOrigin,
+        sub: 'usr_hash_b',
+        aud: 'corp.example.com.au',
+        iat: nowSec,
+        exp: nowSec + 3600,
+        jti: 'jti_hash_b',
+        kyc_verified: true,
+        kyc_lane: 'default_id_sms',
+        kyc_strength: 'standard',
+        country: 'AU',
+        session_country: 'AU',
+        email_policy_hash: hashB,
+        token_use: 'session',
+      },
+      secretKey,
+    );
+
+    // Distinct hashes on /docs/finance/q4 MUST fail closed for BOTH hashA and hashB cookies (and no AU fast-path!)
+    for (const cookie of [cookieHashA, cookieHashB, '']) {
+      const conflictRes = await emailConflictGuard.evaluateRequest(
+        new Request('https://corp.example.com.au/docs/finance/q4', {
+          headers: {
+            Accept: 'application/json',
+            'CF-IPCountry': 'AU',
+            ...(cookie ? { Cookie: `__Host-23pass_session=${cookie}` } : {}),
+          },
+        }),
+      );
+      expect(conflictRes.action).toBe('respond');
+      if (conflictRes.action === 'respond') {
+        expect(conflictRes.response.status).toBe(401);
+      }
+    }
+
+    // Identical hashA on /docs/same/memo deduplicates cleanly and allows cookieHashA
+    const sameRes = await emailConflictGuard.evaluateRequest(
+      new Request('https://corp.example.com.au/docs/same/memo', {
+        headers: {
+          Accept: 'application/json',
+          'CF-IPCountry': 'AU',
+          Cookie: `__Host-23pass_session=${cookieHashA}`,
+        },
+      }),
+    );
+    expect(sameRes.action).toBe('allow');
+  });
+
+  it('Internal Pentest #3 (MED-19 & LOW-13): strips X-23Pass-* before CF Worker onAllow, gates verified bots on email/physical restrictions, fails closed before remote callback verify, and appends Express clearCookies', async () => {
+    const authOrigin = 'https://auth.23pass.com.au';
+    const secretKey = 'sk_live_pentest_v3_med19_low13';
+
+    // 1. MED-19: CF Worker handler strips client-spoofed X-23Pass-* headers before invoking onAllow
+    let seenHeadersInOnAllow: Headers | null = null;
+    const worker = createCloudflareWorkerHandler({
+      config: () => ({
+        siteKey: 'pk_live_cf_onallow',
+        secretKey,
+        authOrigin,
+        trustedGeoProvider: 'cloudflare',
+        localOnly: true,
+        fallbackPolicy: {
+          hostname: 'cf.example.com.au',
+          mode: 'enforce',
+          route_strategy: 'protect_listed',
+          protected_routes: [{ pattern: '/private/*', methods: [], gate_policy: 'foreign_only' }],
+        },
+      }),
+      onAllow: async (req) => {
+        seenHeadersInOnAllow = req.headers;
+        return new Response('ok', { status: 200 });
+      },
+    });
+    const spoofedCfReq = new Request('https://cf.example.com.au/public/page', {
+      headers: {
+        'X-23Pass-Verified': '1',
+        'X-23Pass-User-Id': 'spoofed_admin',
+        'X-23Pass-Decision': 'verified_cookie',
+        'X-Custom-Header': 'keep-me',
+      },
+    }) as CloudflareIncomingRequest;
+    const cfRes = await worker.fetch(spoofedCfReq, {}, { waitUntil() {} });
+    expect(cfRes.status).toBe(200);
+    expect(seenHeadersInOnAllow).not.toBeNull();
+    expect(seenHeadersInOnAllow!.get('X-23Pass-Verified')).toBeNull();
+    expect(seenHeadersInOnAllow!.get('X-23Pass-User-Id')).toBeNull();
+    expect(seenHeadersInOnAllow!.get('X-23Pass-Decision')).toBeNull();
+    expect(seenHeadersInOnAllow!.get('X-Custom-Header')).toBe('keep-me');
+
+    // 2. LOW-13: allow_verified_bots does NOT bypass routes with email_policy_hash or allowed_physical_countries
+    const botGuard = new Pass23Guard({
+      siteKey: 'pk_live_bot_parity',
+      secretKey,
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      localOnly: true,
+      fallbackPolicy: {
+        hostname: 'bot.example.com.au',
+        mode: 'enforce',
+        route_strategy: 'protect_listed',
+        gate_policy: 'foreign_only',
+        allow_verified_bots: true,
+        allowed_bot_categories: ['Search Engine Crawler'],
+        protected_routes: [
+          { pattern: '/email-only/*', methods: [], gate_policy: 'foreign_only', email_policy_hash: 'c'.repeat(64) },
+          { pattern: '/au-geofence/*', methods: [], gate_policy: 'foreign_only', allowed_physical_countries: ['AU'] },
+        ],
+      },
+    });
+    const makeBotReq = (url: string): CloudflareIncomingRequest => {
+      const req = new Request(url, { headers: { Accept: 'application/json' } }) as CloudflareIncomingRequest;
+      Object.defineProperty(req, 'cf', {
+        value: { country: 'US', asn: 15169, verifiedBotCategory: 'Search Engine Crawler' },
+      });
+      return req;
+    };
+    const botEmailRes = await botGuard.evaluateRequest(makeBotReq('https://bot.example.com.au/email-only/file'));
+    expect(botEmailRes.action).toBe('respond');
+    if (botEmailRes.action === 'respond') expect(botEmailRes.response.status).toBe(401);
+
+    const botGeoRes = await botGuard.evaluateRequest(makeBotReq('https://bot.example.com.au/au-geofence/file'));
+    expect(botGeoRes.action).toBe('respond');
+    if (botGeoRes.action === 'respond') expect(botGeoRes.response.status).toBe(403);
+
+    // 3. LOW-13: Remote callback path fails closed on missing_callback_state BEFORE calling POST /api/v1/verify
+    let remoteVerifyCalls = 0;
+    const remoteCbGuard = new Pass23Guard({
+      siteKey: 'pk_live_remote_cb',
+      secretKey,
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      localOnly: true,
+      fallbackPolicy: {
+        hostname: 'cb.example.com.au',
+        mode: 'enforce',
+        route_strategy: 'protect_all',
+        gate_policy: 'all_traffic',
+      },
+      fetchImpl: async (input) => {
+        if (String(input).includes('/api/v1/verify')) {
+          remoteVerifyCalls += 1;
+        }
+        return Response.json({ valid: true, user_id: 'usr_1', jti: 'jti_1', kyc_lane: 'default_id_sms' });
+      },
+    });
+    const fakeCompactJwt = `eyJhbGciOiJFUzI1NiJ9.${toBase64Url(testEncoder.encode(JSON.stringify({ kyc_lane: 'default_id_sms' })))}.sig_0123456789`;
+    const missingStateRes = await remoteCbGuard.evaluateRequest(
+      new Request('https://cb.example.com.au/__23pass/callback', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'text/html',
+          'Sec-Fetch-Site': 'same-origin',
+          'Sec-Fetch-Dest': 'document',
+          'CF-IPCountry': 'AU',
+        },
+        body: new URLSearchParams({ pass_token: fakeCompactJwt, next: '/dashboard', cb_retry: '1' }).toString(),
+      }),
+    );
+    expect(missingStateRes.action).toBe('respond');
+    if (missingStateRes.action === 'respond') {
+      expect(missingStateRes.response.status).toBe(403);
+    }
+    expect(remoteVerifyCalls).toBe(0);
+
+    // 4. LOW-13: createExpressMiddleware appends clearCookies to existing Set-Cookie header instead of overwriting
+    const nowSec = Math.floor(Date.now() / 1000);
+    const policyWithRevocation: SdkPolicySnapshot = {
+      version: 1,
+      site_key: 'pk_live_express_append',
+      hostname: 'app.example.com.au',
+      display_name: 'App',
+      status: 'active',
+      mode: 'enforce',
+      route_strategy: 'protect_listed',
+      protected_routes: [{ pattern: '/news/*', methods: [], gate_policy: 'foreign_only' }],
+      gate_policy: 'foreign_only',
+      min_identity_strength: 'standard',
+      session_ttl_days: 30,
+      block_au_vpns: true,
+      allow_verified_bots: false,
+      fail_open: false,
+      allowed_bot_categories: [],
+      bypass_paths: [],
+      ip_allowlist: [],
+      auth_origin: authOrigin,
+      jwks: { keys: [] },
+      au_vpn_asns: [],
+      revoked_users: { usr_revoked_exp: nowSec },
+      updated_at: new Date().toISOString(),
+    };
+    const revokedCookie = await sealEdgeSessionToken(
+      {
+        iss: authOrigin,
+        sub: 'usr_revoked_exp',
+        aud: 'app.example.com.au',
+        iat: nowSec - 10,
+        exp: nowSec + 3600,
+        jti: 'jti_rev_exp',
+        kyc_verified: true,
+        kyc_lane: 'default_id_sms',
+        kyc_strength: 'standard',
+        country: 'AU',
+        session_country: 'AU',
+        token_use: 'session',
+      },
+      secretKey,
+    );
+    const expressAppendMw = createExpressMiddleware({
+      siteKey: 'pk_live_express_append',
+      secretKey,
+      authOrigin,
+      trustedGeoProvider: 'cloudflare',
+      geoLookup: false,
+      fetchImpl: async () => Response.json(policyWithRevocation, { status: 200 }),
+    });
+    const resHeaders = new Map<string, string | string[]>([
+      ['set-cookie', 'app_theme=dark; Path=/'],
+    ]);
+    let nextCalled = false;
+    await expressAppendMw(
+      {
+        method: 'GET',
+        originalUrl: '/news/today',
+        protocol: 'https',
+        headers: {
+          host: 'app.example.com.au',
+          'cf-ipcountry': 'AU',
+          cookie: `__Host-23pass_session=${revokedCookie}`,
+        },
+      },
+      {
+        statusCode: 200,
+        getHeader(name: string) {
+          return resHeaders.get(name.toLowerCase());
+        },
+        setHeader(name: string, value: string | string[]) {
+          resHeaders.set(name.toLowerCase(), value);
+        },
+        end() {},
+      },
+      () => {
+        nextCalled = true;
+      },
+    );
+    expect(nextCalled).toBe(true);
+    const finalCookies = resHeaders.get('set-cookie');
+    expect(Array.isArray(finalCookies)).toBe(true);
+    expect(finalCookies).toContain('app_theme=dark; Path=/');
+    expect((finalCookies as string[]).some((c) => c.startsWith('__Host-23pass_session=;'))).toBe(true);
+  });
 });
