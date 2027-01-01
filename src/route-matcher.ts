@@ -344,6 +344,24 @@ export interface CompiledPathMatcher {
   matches(canonicalPath: string): boolean;
 }
 
+function normalizePatternSlashes(rawPattern: string): string {
+  const withLead = rawPattern.startsWith('/') ? rawPattern : `/${rawPattern}`;
+  const collapsed = withLead.replace(/\/{2,}/g, '/');
+  if (collapsed.length > 1 && collapsed.endsWith('/')) {
+    return stripTrailingChar(collapsed, '/') || '/';
+  }
+  return collapsed;
+}
+
+function extractGlobstarBasePattern(normalizedPattern: string): string | undefined {
+  if (!normalizedPattern.endsWith('/**')) return undefined;
+  let base = normalizedPattern;
+  while (base.endsWith('/**')) {
+    base = base.slice(0, -3);
+  }
+  return base ? (stripTrailingChar(base, '/') || '/') : '/';
+}
+
 export function compilePathMatcher(
   patterns: readonly string[],
   options?: { caseInsensitive?: boolean },
@@ -357,7 +375,7 @@ export function compilePathMatcher(
   for (const rawPattern of patterns) {
     const trimmed = rawPattern.trim();
     if (!trimmed) continue;
-    const normalized = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+    const normalized = normalizePatternSlashes(trimmed);
 
     if (normalized === '/*' || normalized === '/**') {
       prefixes.push({ base: '/', prefix: '/' });
@@ -376,7 +394,12 @@ export function compilePathMatcher(
     }
 
     if (normalized.includes('*')) {
-      globs.push(fold(normalized));
+      const folded = fold(normalized);
+      globs.push(folded);
+      const basePattern = extractGlobstarBasePattern(normalized);
+      if (basePattern) {
+        globs.push(fold(basePattern));
+      }
       continue;
     }
 
@@ -429,6 +452,7 @@ interface PrefixRouteRule extends IndexedRouteRule {
 
 interface GlobRouteRule extends IndexedRouteRule {
   pattern: string;
+  basePattern?: string;
 }
 
 export interface CompiledRouteMatcher {
@@ -450,6 +474,86 @@ const UNAUTH_ACTION_RANK: Record<UnauthAction, number> = {
  */
 export const CONFLICTING_EMAIL_POLICY_HASH_SENTINEL = '__pass23_conflicting_email_policy__';
 
+export interface NormalizedSdkBiometricPolicy {
+  minIdentityStrength: KycStrength;
+  allowBiometric: boolean;
+  biometricOnly: boolean;
+  allowedCountries: string[];
+}
+
+function normalizeSdkAllowedCountriesInput(raw?: readonly string[] | null): string[] {
+  if (!Array.isArray(raw)) return ['AU'];
+  if (raw.length === 0) return [];
+  const cleaned = raw
+    .filter((c): c is string => typeof c === 'string')
+    .map((c) => c.trim().toUpperCase())
+    .filter((c) => c === '*' || /^[A-Z]{2}$/.test(c));
+  if (cleaned.includes('*')) return ['*'];
+  return Array.from(new Set(cleaned));
+}
+
+function sdkCountriesAllowAu(countries: readonly string[]): boolean {
+  return countries.includes('*') || countries.includes('AU');
+}
+
+function sdkCountriesAllowNonAu(countries: readonly string[]): boolean {
+  return countries.includes('*') || countries.some((c) => c !== 'AU');
+}
+
+/**
+ * Normalizes the 2-axis Assurance Level x Biometric & Country Filter policy invariant
+ * (cross-SDK parity), preserving explicit
+ * empty deny-all `allowedCountries: []` without re-enabling biometric on conflicts.
+ */
+export function resolveSdkBiometricAndCountryPolicy(input: {
+  minIdentityStrength?: KycStrength | null;
+  allowBiometric?: boolean | null;
+  biometricOnly?: boolean | null;
+  allowedCountries?: readonly string[] | null;
+}): NormalizedSdkBiometricPolicy {
+  const rawStrength = normalizeKycStrength(input.minIdentityStrength, 'standard');
+  const countries = normalizeSdkAllowedCountriesInput(input.allowedCountries);
+
+  if (rawStrength === 'strong') {
+    if (countries.length === 0 || !sdkCountriesAllowAu(countries)) {
+      return {
+        minIdentityStrength: 'strong',
+        allowBiometric: false,
+        biometricOnly: false,
+        allowedCountries: [],
+      };
+    }
+    return {
+      minIdentityStrength: 'strong',
+      allowBiometric: false,
+      biometricOnly: false,
+      allowedCountries: ['AU'],
+    };
+  }
+
+  if (countries.length === 0) {
+    return {
+      minIdentityStrength: rawStrength === 'lite' && input.biometricOnly ? 'standard' : rawStrength,
+      allowBiometric: Boolean(input.allowBiometric),
+      biometricOnly: Boolean(input.biometricOnly),
+      allowedCountries: [],
+    };
+  }
+
+  const includesAu = sdkCountriesAllowAu(countries);
+  const includesNonAu = sdkCountriesAllowNonAu(countries);
+  const biometricOnly = !includesAu || Boolean(input.biometricOnly);
+  const allowBiometric = biometricOnly || includesNonAu || Boolean(input.allowBiometric);
+  const minIdentityStrength: KycStrength = biometricOnly ? 'standard' : rawStrength;
+
+  return {
+    minIdentityStrength,
+    allowBiometric,
+    biometricOnly,
+    allowedCountries: countries,
+  };
+}
+
 /**
  * Merges multiple matched `ProtectedRouteRule` entries using strictest-wins semantics
  * so an overlapping weaker rule can never downgrade a stricter matched rule.
@@ -460,9 +564,12 @@ export function mergeProtectedRouteRules(
     gate_policy?: GatePolicy;
     min_identity_strength?: KycStrength;
     require_hardware_key?: boolean;
+    require_medicare?: boolean;
+    allow_biometric?: boolean;
     biometric_only?: boolean;
     allowed_countries?: string[];
     allowed_physical_countries?: string[];
+    allowed_ip_ranges?: string[];
     email_policy_hash?: string | null;
     min_age?: number | null;
   } = {},
@@ -477,12 +584,15 @@ export function mergeProtectedRouteRules(
     'standard',
   );
   const defaultHwk = policyDefaults.require_hardware_key === true;
+  const defaultRequireMedicare = policyDefaults.require_medicare === true;
+  const defaultAllowBiometric = policyDefaults.allow_biometric === true;
   const defaultBiometricOnly = policyDefaults.biometric_only === true;
-  const defaultCountries = Array.isArray(policyDefaults.allowed_countries)
-    ? policyDefaults.allowed_countries
-    : ['AU'];
+  const defaultCountries = normalizeSdkAllowedCountriesInput(policyDefaults.allowed_countries);
   const defaultPhysicalCountries = Array.isArray(policyDefaults.allowed_physical_countries)
     ? policyDefaults.allowed_physical_countries
+    : ['*'];
+  const defaultIpRanges = Array.isArray(policyDefaults.allowed_ip_ranges)
+    ? policyDefaults.allowed_ip_ranges
     : ['*'];
   const defaultEmailHash =
     typeof policyDefaults.email_policy_hash === 'string' && policyDefaults.email_policy_hash.trim()
@@ -500,9 +610,12 @@ export function mergeProtectedRouteRules(
   let mergedStrength: KycStrength = 'lite';
   let mergedStrengthRank = 0;
   let mergedHwk = false;
+  let mergedRequireMedicare = false;
+  let mergedAllowBiometric = true;
   let mergedBiometricOnly = false;
   let mergedCountries: string[] | null = null;
   let mergedPhysicalCountries: string[] | null = null;
+  let mergedIpRanges: string[] | null = null;
   let mergedEmailHash: string | null = null;
   const mergedScopes: string[] = [];
   let maxMinAge: number | null = null;
@@ -516,15 +629,10 @@ export function mergeProtectedRouteRules(
       mergedGate = 'all_traffic';
     }
 
-    const effStrength: KycStrength = normalizeKycStrength(
+    const effStrengthInput: KycStrength = normalizeKycStrength(
       rule.min_identity_strength ?? defaultStrength,
       defaultStrength,
     );
-    const sRank = KYC_STRENGTH_RANK[effStrength];
-    if (sRank > mergedStrengthRank) {
-      mergedStrengthRank = sRank;
-      mergedStrength = effStrength;
-    }
 
     const effHwk =
       rule.require_hardware_key !== undefined ? Boolean(rule.require_hardware_key) : defaultHwk;
@@ -532,15 +640,47 @@ export function mergeProtectedRouteRules(
       mergedHwk = true;
     }
 
-    const effBiometricOnly =
+    const effMedicare =
+      rule.require_medicare !== undefined
+        ? Boolean(rule.require_medicare)
+        : defaultRequireMedicare;
+    if (effMedicare) {
+      mergedRequireMedicare = true;
+    }
+
+    const effAllowBiometricInput =
+      rule.allow_biometric !== undefined ? Boolean(rule.allow_biometric) : defaultAllowBiometric;
+
+    const effBiometricOnlyInput =
       rule.biometric_only !== undefined ? Boolean(rule.biometric_only) : defaultBiometricOnly;
-    if (effBiometricOnly) {
+
+    const effCountriesInput = Array.isArray(rule.allowed_countries)
+      ? normalizeSdkAllowedCountriesInput(rule.allowed_countries)
+      : defaultCountries;
+
+    // HIGH-06 (Internal Pentest #9): Normalize each rule individually first, then merge
+    // `allow_biometric` with restrictive-AND and `biometric_only` with OR.
+    const ruleBioPolicy = resolveSdkBiometricAndCountryPolicy({
+      minIdentityStrength: effStrengthInput,
+      allowBiometric: effAllowBiometricInput,
+      biometricOnly: effBiometricOnlyInput,
+      allowedCountries: effCountriesInput,
+    });
+
+    const sRank = KYC_STRENGTH_RANK[ruleBioPolicy.minIdentityStrength];
+    if (sRank > mergedStrengthRank) {
+      mergedStrengthRank = sRank;
+      mergedStrength = ruleBioPolicy.minIdentityStrength;
+    }
+
+    if (!ruleBioPolicy.allowBiometric) {
+      mergedAllowBiometric = false;
+    }
+    if (ruleBioPolicy.biometricOnly) {
       mergedBiometricOnly = true;
     }
 
-    const effCountries = Array.isArray(rule.allowed_countries)
-      ? rule.allowed_countries
-      : defaultCountries;
+    const effCountries = ruleBioPolicy.allowedCountries;
     if (mergedCountries === null) {
       mergedCountries = [...effCountries];
     } else if (mergedCountries.includes('*')) {
@@ -564,6 +704,15 @@ export function mergeProtectedRouteRules(
         effPhysicalCountries.includes(c),
       );
       mergedPhysicalCountries = physIntersection;
+    }
+
+    const effIpRanges = Array.isArray(rule.allowed_ip_ranges)
+      ? rule.allowed_ip_ranges
+      : defaultIpRanges;
+    if (mergedIpRanges === null) {
+      mergedIpRanges = [...effIpRanges];
+    } else {
+      mergedIpRanges = intersectSdkIpRanges(mergedIpRanges, effIpRanges);
     }
 
     const rawEffEmailHash =
@@ -621,16 +770,38 @@ export function mergeProtectedRouteRules(
     }
   }
 
+  if (mergedStrength === 'strong') {
+    mergedAllowBiometric = false;
+  }
+  if (
+    mergedCountries !== null &&
+    mergedCountries.length > 0 &&
+    !sdkCountriesAllowAu(mergedCountries)
+  ) {
+    mergedBiometricOnly = true;
+    if (mergedStrength === 'lite') {
+      mergedStrength = 'standard';
+    }
+  }
+  // HIGH-06 (Internal Pentest #9): Unsatisfiable overlapping-rule conflict
+  // (one rule forbids biometric while another requires biometric-only) -> fail closed deny-all.
+  if (!mergedAllowBiometric && mergedBiometricOnly) {
+    mergedCountries = [];
+  }
+
   return {
     ...first,
     gate_policy: mergedGate,
     min_identity_strength: mergedStrength,
     require_hardware_key: mergedHwk,
-    ...(mergedBiometricOnly ? { biometric_only: true } : {}),
+    require_medicare: mergedRequireMedicare,
+    allow_biometric: mergedAllowBiometric,
+    biometric_only: mergedBiometricOnly,
     ...(mergedCountries ? { allowed_countries: mergedCountries } : {}),
     ...(mergedPhysicalCountries
       ? { allowed_physical_countries: mergedPhysicalCountries }
       : {}),
+    ...(mergedIpRanges ? { allowed_ip_ranges: mergedIpRanges } : {}),
     ...(mergedEmailHash ? { email_policy_hash: mergedEmailHash } : {}),
     ...(mergedScopes.length > 0 ? { required_scopes: mergedScopes } : { required_scopes: undefined }),
     ...(maxMinAge !== null
@@ -652,11 +823,15 @@ export function compileRouteMatcher(rules: readonly ProtectedRouteRule[]): Compi
     const rule = rules[index]!;
     const raw = rule.pattern.trim();
     if (!raw) continue;
-    const normalized = raw.startsWith('/') ? raw : `/${raw}`;
-    const methods =
-      rule.methods && rule.methods.length > 0
-        ? new Set(rule.methods.map((m) => m.toUpperCase()))
-        : null;
+    const normalized = normalizePatternSlashes(raw);
+    let methods: Set<string> | null = null;
+    if (rule.methods && rule.methods.length > 0) {
+      methods = new Set(rule.methods.map((m) => m.toUpperCase()));
+      // MED-12: Automatically include HEAD whenever GET is protected (RFC 9110 §9.3.2).
+      if (methods.has('GET')) {
+        methods.add('HEAD');
+      }
+    }
 
     if (normalized === '/*' || normalized === '/**') {
       prefixes.push({ index, rule, methods, base: '/', prefix: '/' });
@@ -675,7 +850,14 @@ export function compileRouteMatcher(rules: readonly ProtectedRouteRule[]): Compi
     }
 
     if (normalized.includes('*')) {
-      globs.push({ index, rule, methods, pattern: normalized.toLowerCase() });
+      const basePattern = extractGlobstarBasePattern(normalized);
+      globs.push({
+        index,
+        rule,
+        methods,
+        pattern: normalized.toLowerCase(),
+        ...(basePattern ? { basePattern: basePattern.toLowerCase() } : {}),
+      });
       continue;
     }
 
@@ -727,7 +909,10 @@ export function compileRouteMatcher(rules: readonly ProtectedRouteRule[]): Compi
         const cand = globs[i]!;
         if (best && cand.index >= best.index) break;
         if (cand.methods && !cand.methods.has(upperMethod)) continue;
-        if (matchGlobPattern(cand.pattern, candidate)) {
+        if (
+          matchGlobPattern(cand.pattern, candidate) ||
+          (cand.basePattern !== undefined && matchGlobPattern(cand.basePattern, candidate))
+        ) {
           best = cand;
           break;
         }
@@ -765,7 +950,10 @@ export function compileRouteMatcher(rules: readonly ProtectedRouteRule[]): Compi
       for (let i = 0; i < globs.length; i++) {
         const cand = globs[i]!;
         if (cand.methods && !cand.methods.has(upperMethod)) continue;
-        if (matchGlobPattern(cand.pattern, candidate)) {
+        if (
+          matchGlobPattern(cand.pattern, candidate) ||
+          (cand.basePattern !== undefined && matchGlobPattern(cand.basePattern, candidate))
+        ) {
           matched.push(cand);
         }
       }
@@ -854,6 +1042,114 @@ function unwrapIpv4FromIpv6(v6: bigint): number | null {
   return null;
 }
 
+type ParsedSdkCidr =
+  | { family: 4; start: number; end: number; raw: string }
+  | { family: 6; start: bigint; end: bigint; raw: string };
+
+const SDK_IPV6_MAX = (1n << 128n) - 1n;
+
+function parseSdkCidrBounds(rawEntry: string): ParsedSdkCidr | null {
+  const entry = rawEntry.trim().toLowerCase();
+  if (!entry) return null;
+  if (!entry.includes('/')) {
+    const v4 = parseIpv4(entry);
+    if (v4 !== null) {
+      return { family: 4, start: v4, end: v4, raw: entry };
+    }
+    const v6 = parseIpv6ToBigInt(entry);
+    if (v6 !== null) {
+      const mapped = unwrapIpv4FromIpv6(v6);
+      if (mapped !== null) {
+        return { family: 4, start: mapped, end: mapped, raw: entry };
+      }
+      return { family: 6, start: v6, end: v6, raw: entry };
+    }
+    return null;
+  }
+  const parts = entry.split('/');
+  if (parts.length !== 2) return null;
+  const [network, prefixStr] = parts;
+  if (!network || !prefixStr || !/^\d{1,3}$/.test(prefixStr)) return null;
+  const prefix = Number(prefixStr);
+  const netV4 = parseIpv4(network);
+  if (netV4 !== null) {
+    if (!Number.isInteger(prefix) || prefix < 1 || prefix > 32) return null;
+    const mask = (~0 << (32 - prefix)) >>> 0;
+    const start = (netV4 & mask) >>> 0;
+    const end = (start | (~mask >>> 0)) >>> 0;
+    return { family: 4, start, end, raw: entry };
+  }
+  const netV6 = parseIpv6ToBigInt(network);
+  if (netV6 !== null) {
+    if (!Number.isInteger(prefix) || prefix < 1 || prefix > 128) return null;
+    const hostBits = BigInt(128 - prefix);
+    const mask = (SDK_IPV6_MAX >> hostBits) << hostBits;
+    const start = netV6 & mask;
+    const hostMask = prefix === 128 ? 0n : (1n << hostBits) - 1n;
+    const end = start | hostMask;
+    if (prefix >= 96 && (start >> 32n) === 0xffffn) {
+      const v4Prefix = prefix - 96;
+      if (v4Prefix < 1) return null;
+      return {
+        family: 4,
+        start: Number(start & 0xffffffffn) >>> 0,
+        end: Number(end & 0xffffffffn) >>> 0,
+        raw: entry,
+      };
+    }
+    return { family: 6, start, end, raw: entry };
+  }
+  return null;
+}
+
+/**
+ * Exact CIDR intersection for merging overlapping `protected_routes` `allowed_ip_ranges`
+ * (strictest-wins; disjoint rules yield `[]` fail-closed deny-all).
+ */
+export function intersectSdkIpRanges(
+  a: readonly string[],
+  b: readonly string[],
+): string[] {
+  if (a.length === 0 || b.length === 0) return [];
+  if (a.includes('*')) return [...b];
+  if (b.includes('*')) return [...a];
+
+  const parsedA: ParsedSdkCidr[] = [];
+  for (const item of a) {
+    const p = parseSdkCidrBounds(item);
+    if (p) parsedA.push(p);
+  }
+  const parsedB: ParsedSdkCidr[] = [];
+  for (const item of b) {
+    const p = parseSdkCidrBounds(item);
+    if (p) parsedB.push(p);
+  }
+
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const pa of parsedA) {
+    for (const pb of parsedB) {
+      if (pa.family !== pb.family) continue;
+      let winner: ParsedSdkCidr | null = null;
+      if (pa.family === 4 && pb.family === 4) {
+        if (pa.start >= pb.start && pa.end <= pb.end) winner = pa;
+        else if (pb.start >= pa.start && pb.end <= pa.end) winner = pb;
+      } else if (pa.family === 6 && pb.family === 6) {
+        if (pa.start >= pb.start && pa.end <= pb.end) winner = pa;
+        else if (pb.start >= pa.start && pb.end <= pa.end) winner = pb;
+      }
+      if (winner) {
+        const key = `${winner.family}:${winner.start.toString()}:${winner.end.toString()}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push(winner.raw);
+        }
+      }
+    }
+  }
+  return out;
+}
+
 export interface CompiledIpAllowlist {
   isEmpty: boolean;
   matches(clientIp: string | null | undefined): boolean;
@@ -865,23 +1161,27 @@ export interface CompiledIpAllowlist {
  * canonicalization, IPv4-mapped IPv6 unwrapping (`::ffff:a.b.c.d`), and IPv4/IPv6 CIDR blocks.
  */
 export function compileIpAllowlist(allowlist: readonly string[]): CompiledIpAllowlist {
-  const exactRaw = new Set<string>();
   const exactV4 = new Set<number>();
   const exactV6 = new Set<bigint>();
   const v4Cidrs: Array<{ netMasked: number; mask: number }> = [];
   const v6Cidrs: Array<{ netShifted: bigint; shift: bigint; prefix: number }> = [];
 
   for (const rawEntry of allowlist ?? []) {
-    const entry = rawEntry.trim().toLowerCase();
+    let entry = rawEntry.trim().toLowerCase();
     if (!entry) continue;
+    if (entry.startsWith('[') && entry.endsWith(']')) {
+      entry = entry.slice(1, -1);
+    }
 
     if (!entry.includes('/')) {
-      exactRaw.add(entry);
       let entryV4 = parseIpv4(entry);
-      const entryV6 = entryV4 === null ? parseIpv6ToBigInt(entry) : null;
+      let entryV6 = entryV4 === null ? parseIpv6ToBigInt(entry) : null;
       if (entryV4 === null && entryV6 !== null) {
         const mapped = unwrapIpv4FromIpv6(entryV6);
-        if (mapped !== null) entryV4 = mapped;
+        if (mapped !== null) {
+          entryV4 = mapped;
+          entryV6 = null;
+        }
       }
       if (entryV4 !== null) exactV4.add(entryV4);
       if (entryV6 !== null) exactV6.add(entryV6);
@@ -890,39 +1190,61 @@ export function compileIpAllowlist(allowlist: readonly string[]): CompiledIpAllo
 
     const parts = entry.split('/');
     if (parts.length !== 2) continue;
-    const [network, prefixStr] = parts;
+    const network = parts[0]!.trim().replace(/^\[|\]$/g, '');
+    const prefixStr = parts[1]!.trim();
     if (!network || !prefixStr || !/^\d{1,3}$/.test(prefixStr)) continue;
     const prefix = Number(prefixStr);
 
     const netV4 = parseIpv4(network);
     if (netV4 !== null) {
-      if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) continue;
-      const mask = prefix === 0 ? 0 : (~0 << (32 - prefix)) >>> 0;
+      // P16-HIGH-01: Reject /0 catch-all CIDRs (0.0.0.0/0) at runtime.
+      if (!Number.isInteger(prefix) || prefix < 1 || prefix > 32) continue;
+      const mask = (~0 << (32 - prefix)) >>> 0;
       v4Cidrs.push({ netMasked: (netV4 & mask) >>> 0, mask });
       continue;
     }
 
     const netV6 = parseIpv6ToBigInt(network);
     if (netV6 !== null) {
-      if (!Number.isInteger(prefix) || prefix < 0 || prefix > 128) continue;
-      const shift = BigInt(128 - prefix);
-      v6Cidrs.push({ netShifted: prefix === 0 ? 0n : netV6 >> shift, shift, prefix });
+      // P16-HIGH-01: Reject /0 catch-all CIDRs (::/0) and unwrap IPv4-mapped IPv6 CIDRs
+      // (::ffff:a.b.c.d/96..128) directly into IPv4 CIDRs (rejecting ::ffff:0.0.0.0/96).
+      if (!Number.isInteger(prefix) || prefix < 1 || prefix > 128) continue;
+      const hostBits = BigInt(128 - prefix);
+      const mask = (SDK_IPV6_MAX >> hostBits) << hostBits;
+      const start = netV6 & mask;
+      if (prefix >= 96 && (start >> 32n) === 0xffffn) {
+        const v4Prefix = prefix - 96;
+        if (v4Prefix < 1) continue;
+        const v4Mask = (~0 << (32 - v4Prefix)) >>> 0;
+        const v4Net = Number(start & 0xffffffffn) >>> 0;
+        v4Cidrs.push({ netMasked: (v4Net & v4Mask) >>> 0, mask: v4Mask });
+        continue;
+      }
+      const shift = hostBits;
+      v6Cidrs.push({ netShifted: netV6 >> shift, shift, prefix });
     }
   }
 
-  const isEmpty = exactRaw.size === 0 && v4Cidrs.length === 0 && v6Cidrs.length === 0;
+  const isEmpty =
+    exactV4.size === 0 && exactV6.size === 0 && v4Cidrs.length === 0 && v6Cidrs.length === 0;
   return {
     isEmpty,
     matches(clientIp: string | null | undefined): boolean {
       if (isEmpty || !clientIp) return false;
-      const normalizedIp = clientIp.trim().toLowerCase();
-      if (exactRaw.has(normalizedIp)) return true;
+      let normalizedIp = clientIp.trim().toLowerCase();
+      if (!normalizedIp) return false;
+      if (normalizedIp.startsWith('[') && normalizedIp.endsWith(']')) {
+        normalizedIp = normalizedIp.slice(1, -1);
+      }
 
       let clientV4 = parseIpv4(normalizedIp);
-      const clientV6 = clientV4 === null ? parseIpv6ToBigInt(normalizedIp) : null;
+      let clientV6 = clientV4 === null ? parseIpv6ToBigInt(normalizedIp) : null;
       if (clientV4 === null && clientV6 !== null) {
         const mapped = unwrapIpv4FromIpv6(clientV6);
-        if (mapped !== null) clientV4 = mapped;
+        if (mapped !== null) {
+          clientV4 = mapped;
+          clientV6 = null;
+        }
       }
 
       if (clientV4 !== null && exactV4.has(clientV4)) return true;
@@ -937,15 +1259,13 @@ export function compileIpAllowlist(allowlist: readonly string[]): CompiledIpAllo
         }
       }
 
-      if (v6Cidrs.length > 0) {
-        const targetV6 =
-          clientV6 ?? (clientV4 !== null ? (0xffffn << 32n) | BigInt(clientV4) : null);
-        if (targetV6 !== null) {
-          for (let i = 0; i < v6Cidrs.length; i++) {
-            const cidr = v6Cidrs[i]!;
-            if (cidr.prefix === 0 || (targetV6 >> cidr.shift) === cidr.netShifted) {
-              return true;
-            }
+      // P16-HIGH-01: Evaluate IPv6 CIDRs strictly against native non-mapped IPv6 clients so
+      // broad IPv6 ranges (e.g. ::/1, ::/64, ::/80) can NEVER match IPv4 clients.
+      if (clientV6 !== null && v6Cidrs.length > 0) {
+        for (let i = 0; i < v6Cidrs.length; i++) {
+          const cidr = v6Cidrs[i]!;
+          if ((clientV6 >> cidr.shift) === cidr.netShifted) {
+            return true;
           }
         }
       }

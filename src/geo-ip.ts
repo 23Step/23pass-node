@@ -220,35 +220,42 @@ export function normalizeIpToGeoPrefix(raw: string | null | undefined): Normaliz
 }
 
 /**
- * Extracts the rightmost public IP from a comma-separated `X-Forwarded-For` chain.
- * Picking the rightmost non-private hop prevents attackers from spoofing an AU IP
- * by prepending a fake left-side `X-Forwarded-For: 1.128.0.1` header.
+ * Extracts the trusted hop IP from a comma-separated `X-Forwarded-For` chain using a bounded
+ * reverse-proxy hop count from the right (default `1`, matching the immediate trusted proxy).
+ * Unlike leftward chain-walking, this never skips past private/CGNAT hops into attacker-prepended
+ * headers and still preserves valid internal/RFC1918 peer IPs for CIDR allowlist matching.
  */
-function pickRightmostPublicFromChain(headerVal: string | null): NormalizedClientIp | null {
+function pickTrustedHopFromChain(
+  headerVal: string | null,
+  trustedProxyHops = 1,
+): NormalizedClientIp | null {
   if (!headerVal) return null;
-  const parts = headerVal.split(',');
-  let fallback: NormalizedClientIp | null = null;
-  for (let i = parts.length - 1; i >= 0; i--) {
-    const parsed = normalizeIpToGeoPrefix(parts[i]);
-    if (!parsed) continue;
-    if (!parsed.isPrivate) return parsed;
-    if (!fallback) fallback = parsed;
-  }
-  return fallback;
+  const parts = headerVal
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return null;
+  const hops = Number.isInteger(trustedProxyHops)
+    ? Math.max(1, Math.min(10, trustedProxyHops))
+    : 1;
+  const targetIdx = Math.max(0, parts.length - hops);
+  return normalizeIpToGeoPrefix(parts[targetIdx]);
 }
 
 /**
  * Resolves the trusted client IP according to the configured edge/CDN provider and TCP peer IP.
  *
  * - On pinned CDN providers (`cloudflare`, `vercel`, `cloudfront`, `gcp`), reads that provider's
- *   authoritative client-IP header (falling back to rightmost public XFF / `peerIp`).
+ *   authoritative client-IP header (falling back to hop-bounded XFF / `peerIp`).
  * - On unpinned origins (`auto`, `edge`, `none`):
  *   - If `peerIp` is already a **public** IP, returns `peerIp` directly and ignores spoofable
  *     `CF-Connecting-IP` / `X-Real-IP` / `X-Forwarded-For` headers.
  *   - If `peerIp` is a **private/loopback** IP (app sits behind an internal load balancer such as
- *     Railway, Render, Fly.io, nginx, or AWS ALB), picks the **rightmost public IP** from
- *     `X-Forwarded-For` (defeating attacker-prepended left-side spoofing), then `X-Real-IP`.
- *   - If `peerIp` is unavailable (generic Web Fetch runtime), falls back to standard headers.
+ *     Railway, Render, Fly.io, nginx, or AWS ALB), picks the exact trusted hop from the right of
+ *     `X-Forwarded-For` (bounded by `trustedProxyHops`, default `1`, defeating attacker-prepended
+ *     left-side spoofing even behind CGNAT/internal hops), then `X-Real-IP`.
+ *   - If `peerIp` is unavailable (generic Web Fetch runtime), refuses untrusted forwarded headers
+ *     unless `trustForwardedWithoutPeerIp` is explicitly enabled.
  */
 export function resolveTrustedClientIp(
   headers: Headers,
@@ -256,6 +263,7 @@ export function resolveTrustedClientIp(
   trustedGeoProvider: TrustedGeoProvider,
   hasNativeCf: boolean,
   trustForwardedWithoutPeerIp = false,
+  trustedProxyHops = 1,
 ): NormalizedClientIp | null {
   const parsedPeer = normalizeIpToGeoPrefix(peerIp);
 
@@ -264,15 +272,15 @@ export function resolveTrustedClientIp(
       normalizeIpToGeoPrefix(headers.get('CF-Connecting-IP')) ??
       parsedPeer ??
       normalizeIpToGeoPrefix(headers.get('X-Real-IP')) ??
-      pickRightmostPublicFromChain(headers.get('X-Forwarded-For'))
+      pickTrustedHopFromChain(headers.get('X-Forwarded-For'), trustedProxyHops)
     );
   }
 
   if (trustedGeoProvider === 'vercel') {
     return (
-      pickRightmostPublicFromChain(headers.get('X-Vercel-Forwarded-For')) ??
+      pickTrustedHopFromChain(headers.get('X-Vercel-Forwarded-For'), trustedProxyHops) ??
       normalizeIpToGeoPrefix(headers.get('X-Real-IP')) ??
-      pickRightmostPublicFromChain(headers.get('X-Forwarded-For')) ??
+      pickTrustedHopFromChain(headers.get('X-Forwarded-For'), trustedProxyHops) ??
       parsedPeer
     );
   }
@@ -280,15 +288,16 @@ export function resolveTrustedClientIp(
   if (trustedGeoProvider === 'cloudfront') {
     return (
       normalizeIpToGeoPrefix(headers.get('CloudFront-Viewer-Address')) ??
-      pickRightmostPublicFromChain(headers.get('X-Forwarded-For')) ??
+      pickTrustedHopFromChain(headers.get('X-Forwarded-For'), trustedProxyHops) ??
       parsedPeer
     );
   }
 
   if (trustedGeoProvider === 'gcp') {
+    // P17-MED-09: GCP External HTTP(S) LB and Cloud Run set X-Forwarded-For and do NOT
+    // strip client-supplied X-Real-IP — never fall back to X-Real-IP on GCP.
     return (
-      pickRightmostPublicFromChain(headers.get('X-Forwarded-For')) ??
-      normalizeIpToGeoPrefix(headers.get('X-Real-IP')) ??
+      pickTrustedHopFromChain(headers.get('X-Forwarded-For'), trustedProxyHops) ??
       parsedPeer
     );
   }
@@ -299,11 +308,16 @@ export function resolveTrustedClientIp(
       // Direct TCP peer is already a public internet client — never trust client-supplied IP headers!
       return parsedPeer;
     }
-    // Behind an internal reverse proxy / load balancer: pick rightmost public IP in XFF first.
-    const xff = pickRightmostPublicFromChain(headers.get('X-Forwarded-For'));
-    if (xff && !xff.isPrivate) return xff;
+    // Behind an internal reverse proxy / load balancer: read the exact trusted hop from the right
+    // without walking leftward past private/CGNAT hops into spoofed entries.
+    // P17-MED-09: If X-Forwarded-For is present and non-empty, fail closed to `parsedPeer`
+    // when the target hop cannot be parsed rather than falling back to spoofable X-Real-IP.
+    const rawXff = headers.get('X-Forwarded-For');
+    if (rawXff && rawXff.trim().length > 0) {
+      return pickTrustedHopFromChain(rawXff, trustedProxyHops) ?? parsedPeer;
+    }
     const realIp = normalizeIpToGeoPrefix(headers.get('X-Real-IP'));
-    if (realIp && !realIp.isPrivate) return realIp;
+    if (realIp) return realIp;
     return parsedPeer;
   }
 
@@ -312,8 +326,10 @@ export function resolveTrustedClientIp(
   if (!trustForwardedWithoutPeerIp) {
     return null;
   }
-  const xff = pickRightmostPublicFromChain(headers.get('X-Forwarded-For'));
-  if (xff) return xff;
+  const rawXff = headers.get('X-Forwarded-For');
+  if (rawXff && rawXff.trim().length > 0) {
+    return pickTrustedHopFromChain(rawXff, trustedProxyHops);
+  }
   return normalizeIpToGeoPrefix(headers.get('X-Real-IP'));
 }
 

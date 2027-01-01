@@ -2,8 +2,8 @@ import { createLocalJWKSet, jwtVerify } from 'jose';
 import { PASS23_DEFAULT_AUTH_ORIGIN } from './constants.js';
 import { toBase64Url, type JSONWebKeySet } from './crypto.js';
 import { isCloudflareWorkersRuntime } from './geo-ip.js';
-import { normalizeKycStrength, satisfiesIdentityStrength, stripTrailingChar } from './route-matcher.js';
-import type { KycStrength, RecordsMatchStatus } from './types.js';
+import { normalizeKycStrength, satisfiesIdentityStrength } from './route-matcher.js';
+import { validateOutboundOrigin, type KycStrength, type RecordsMatchStatus } from './types.js';
 
 export interface Pass23PkcePair {
   /** High-entropy PKCE verifier — store in an httpOnly cookie/session and submit to `/oidc/token`. */
@@ -111,11 +111,11 @@ export interface Pass23LoginClaims {
 export interface Pass23LoginUserInfo {
   sub: string;
   kyc_verified: boolean;
-  kyc_strength: KycStrength;
+  kyc_strength: KycStrength | 'none';
   records_match_status?: RecordsMatchStatus;
   hardware_key_verified?: boolean;
   kyc_lane: string;
-  country: string;
+  country?: string;
   verified_factors: string[];
   email?: string;
   email_verified?: boolean;
@@ -218,22 +218,7 @@ const oidcJwksCache = new Map<
 const oidcJwksInflight = new Map<string, Promise<ReturnType<typeof createLocalJWKSet>>>();
 
 function normalizeIssuer(raw?: string): string {
-  const candidate = stripTrailingChar((raw || PASS23_DEFAULT_AUTH_ORIGIN).trim(), '/');
-  let parsed: URL;
-  try {
-    parsed = new URL(candidate);
-  } catch {
-    throw new Error('23Pass Login authOrigin must be a valid URL');
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error('23Pass Login authOrigin must not contain embedded credentials');
-  }
-  const host = parsed.hostname.toLowerCase();
-  const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
-  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
-    throw new Error('23Pass Login authOrigin must use https:// (http:// is allowed only for localhost)');
-  }
-  return parsed.origin;
+  return validateOutboundOrigin(raw || PASS23_DEFAULT_AUTH_ORIGIN, '23Pass Login authOrigin');
 }
 
 function randomBase64Url(byteLength: number): string {
@@ -471,6 +456,7 @@ export async function verifyPass23LoginIdToken(
       algorithms: ['RS256'],
       issuer,
       audience: clientId,
+      clockTolerance: 30,
       requiredClaims: ['exp', 'iat', 'sub'],
       ...(options.currentDate ? { currentDate: options.currentDate } : {}),
     });
@@ -493,7 +479,20 @@ export async function verifyPass23LoginIdToken(
     }
   }
 
+  // LOW-12: Reject unexpected non-JWT `typ` headers (e.g. `at+jwt`, `23pass+sd-jwt`) to prevent JWT type confusion.
+  const headerTyp = verified.protectedHeader.typ;
+  if (headerTyp !== undefined && (typeof headerTyp !== 'string' || headerTyp.toUpperCase() !== 'JWT')) {
+    throw new Error(`Unexpected 23Pass Login id_token typ "${String(headerTyp)}" (expected "JWT")`);
+  }
+
   const payload = verified.payload as Record<string, unknown>;
+  const nowSec = Math.floor((options.currentDate ? options.currentDate.getTime() : Date.now()) / 1000);
+  if (typeof payload.iat !== 'number' || !Number.isFinite(payload.iat) || payload.iat <= 0) {
+    throw new Error('23Pass Login id_token is missing a valid positive iat claim');
+  }
+  if (payload.iat > nowSec + 30) {
+    throw new Error('23Pass Login id_token iat is in the future');
+  }
   // OIDC Core §3.1.3.7: validate azp when multiple audiences are present (or whenever azp is present)
   if (Array.isArray(payload.aud) && payload.aud.length > 1) {
     if (typeof payload.azp !== 'string' || payload.azp !== clientId) {
@@ -530,10 +529,12 @@ export async function verifyPass23LoginIdToken(
         typeof payload.kyc_strength === 'string' ? payload.kyc_strength : undefined,
         'lite',
       );
+  // MED-13 (Internal Pentest #11): Enforce `minStrength` unconditionally whenever specified so
+  // combining `allowIdpOnlySso: true` with `minStrength` never accepts unverified IdP-only SSO
+  // while rejecting higher-assurance Lite/Standard KYC+SSO tokens.
   if (
     options.minStrength &&
-    !(isIdpOnlySso && !kycVerified) &&
-    (kycStrength === 'none' || !satisfiesIdentityStrength(kycStrength, options.minStrength))
+    (!kycVerified || kycStrength === 'none' || !satisfiesIdentityStrength(kycStrength, options.minStrength))
   ) {
     throw new Error(
       `23Pass Login assurance strength "${kycStrength}" does not meet required "${options.minStrength}"`,
@@ -587,7 +588,12 @@ export async function verifyPass23LoginIdToken(
     ...(typeof payload.hardware_key_verified === 'boolean'
       ? { hardware_key_verified: hardwareKeyVerified }
       : {}),
-    kyc_lane: typeof payload.kyc_lane === 'string' ? payload.kyc_lane : 'default_id_sms',
+    kyc_lane:
+      typeof payload.kyc_lane === 'string' && payload.kyc_lane.trim()
+        ? payload.kyc_lane.trim()
+        : kycVerified
+          ? 'default_id_sms'
+          : 'none',
     ...(typeof payload.country === 'string' && payload.country.trim()
       ? { country: payload.country.trim() }
       : kycVerified
@@ -745,21 +751,35 @@ export async function fetchPass23LoginUserInfo(
   const parsedUserInfoEmailVerified =
     typeof json.email_verified === 'boolean' ? json.email_verified : undefined;
 
+  const kycVerified = json.kyc_verified === true;
+  const kycStrength: KycStrength | 'none' = !kycVerified
+    ? 'none'
+    : normalizeKycStrength(
+        typeof json.kyc_strength === 'string' ? json.kyc_strength : undefined,
+        'lite',
+      );
+
   return {
     sub: json.sub,
-    kyc_verified: json.kyc_verified === true,
-    kyc_strength: normalizeKycStrength(
-      typeof json.kyc_strength === 'string' ? json.kyc_strength : undefined,
-      'lite',
-    ),
+    kyc_verified: kycVerified,
+    kyc_strength: kycStrength,
     ...(parsedUserInfoRecordsMatchStatus
       ? { records_match_status: parsedUserInfoRecordsMatchStatus }
       : {}),
     ...(typeof json.hardware_key_verified === 'boolean'
       ? { hardware_key_verified: json.hardware_key_verified }
       : {}),
-    kyc_lane: typeof json.kyc_lane === 'string' ? json.kyc_lane : 'default_id_sms',
-    country: typeof json.country === 'string' ? json.country : 'AU',
+    kyc_lane:
+      typeof json.kyc_lane === 'string' && json.kyc_lane.trim()
+        ? json.kyc_lane.trim()
+        : kycVerified
+          ? 'default_id_sms'
+          : 'none',
+    ...(typeof json.country === 'string' && json.country.trim()
+      ? { country: json.country.trim() }
+      : kycVerified
+        ? { country: 'AU' }
+        : {}),
     verified_factors: Array.isArray(json.verified_factors)
       ? json.verified_factors.filter((x): x is string => typeof x === 'string')
       : [],

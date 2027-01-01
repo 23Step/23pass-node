@@ -27,6 +27,7 @@ const derivedKeyCache = new Map<string, CryptoKey>();
 const MAX_KEYLESS_PQC_CANDIDATES = 2;
 const HAS_NODE_BUFFER = typeof Buffer !== 'undefined' && typeof Buffer.from === 'function';
 const BASE64URL_RE = /^[A-Za-z0-9_-]*$/;
+const CB_STATE_HASH_RE = /^[A-Za-z0-9_-]{43}$/;
 
 export function toBase64Url(bytes: Uint8Array): string {
   if (HAS_NODE_BUFFER) {
@@ -46,6 +47,15 @@ export function toBase64Url(bytes: Uint8Array): string {
   return end === b64.length ? b64 : b64.slice(0, end);
 }
 
+function base64UrlCharValue(code: number): number {
+  if (code >= 65 && code <= 90) return code - 65; // A-Z -> 0..25
+  if (code >= 97 && code <= 122) return code - 71; // a-z -> 26..51
+  if (code >= 48 && code <= 57) return code + 4; // 0-9 -> 52..61
+  if (code === 45) return 62; // '-'
+  if (code === 95) return 63; // '_'
+  return -1;
+}
+
 export function fromBase64Url(input: string): Uint8Array {
   if (
     typeof input !== 'string' ||
@@ -53,7 +63,15 @@ export function fromBase64Url(input: string): Uint8Array {
     input.length % 4 === 1 ||
     !BASE64URL_RE.test(input)
   ) {
-    throw new Error('Invalid base64url encoding');
+    throw new Error('Invalid canonical base64url string');
+  }
+  // RFC 4648 §3.5: Enforce zero unused trailing low bits on the final base64url character.
+  const rem = input.length % 4;
+  if (rem === 2 || rem === 3) {
+    const lastVal = base64UrlCharValue(input.charCodeAt(input.length - 1));
+    if ((rem === 2 && (lastVal & 0x0f) !== 0) || (rem === 3 && (lastVal & 0x03) !== 0)) {
+      throw new Error('Invalid canonical base64url string');
+    }
   }
   if (HAS_NODE_BUFFER) {
     const buf = Buffer.from(input, 'base64url');
@@ -204,6 +222,9 @@ function validateClaims(
   }
   if (typeof payload.nbf === 'number' && payload.nbf - tolerance > nowSec) {
     return { valid: false, code: 'invalid_claims', message: 'JWT not yet valid (nbf)' };
+  }
+  if (typeof payload.iat === 'number' && payload.iat - Math.max(tolerance, 30) > nowSec) {
+    return { valid: false, code: 'invalid_claims', message: 'JWT issued-at (iat) is in the future' };
   }
 
   if (payload.iss !== options.expectedIssuer) {
@@ -395,6 +416,25 @@ function validateClaims(
       : undefined;
   const parsedEmailVerified =
     !isBreakGlassUnverified && payload.email_verified === true ? true : undefined;
+  const rawSessionCountry =
+    typeof payload.session_country === 'string'
+      ? payload.session_country.trim().toUpperCase()
+      : undefined;
+  const parsedSessionCountry =
+    rawSessionCountry && /^(?:[A-Z]{2}|T1|XX)$/.test(rawSessionCountry)
+      ? rawSessionCountry
+      : undefined;
+  let parsedCbStateHash: string | undefined;
+  if (payload.cb_state_hash !== undefined) {
+    if (typeof payload.cb_state_hash !== 'string' || !CB_STATE_HASH_RE.test(payload.cb_state_hash)) {
+      return {
+        valid: false,
+        code: 'invalid_claims',
+        message: 'JWT cb_state_hash must be a valid 43-character base64url SHA-256 digest',
+      };
+    }
+    parsedCbStateHash = payload.cb_state_hash;
+  }
 
   return {
     valid: true,
@@ -425,8 +465,10 @@ function validateClaims(
         : {}),
       ...(parsedBreakGlassCode ? { break_glass_code: parsedBreakGlassCode } : {}),
       country: typeof payload.country === 'string' ? payload.country : 'AU',
+      ...(parsedSessionCountry ? { session_country: parsedSessionCountry } : {}),
       ...(parsedEmailPolicyHash ? { email_policy_hash: parsedEmailPolicyHash } : {}),
       ...(parsedEmailVerified ? { email_verified: true } : {}),
+      ...(parsedCbStateHash ? { cb_state_hash: parsedCbStateHash } : {}),
       ...(parsedTokenUse ? { token_use: parsedTokenUse } : {}),
     },
   };
@@ -463,12 +505,45 @@ export async function verifyEdgeJwt(
     return { valid: false, code: 'malformed', message: 'Invalid JWT protected header' };
   }
 
+  // LOW-03 (Internal Pentest #10): Reject unsupported critical header extensions (RFC 7515 §4.1.11)
+  // and unencoded payload claims (`b64: false` or non-boolean `b64`, RFC 7797).
+  if (Object.prototype.hasOwnProperty.call(protectedHeader, 'crit')) {
+    return {
+      valid: false,
+      code: 'malformed',
+      message: 'Unsupported JWT critical header parameter (crit)',
+    };
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(protectedHeader, 'b64') &&
+    protectedHeader.b64 !== true
+  ) {
+    return {
+      valid: false,
+      code: 'malformed',
+      message: 'Unsupported JWT unencoded payload header (b64)',
+    };
+  }
+
   const alg = protectedHeader.alg;
   if (!isSupportedSigningAlg(alg)) {
     return {
       valid: false,
       code: 'invalid_signature',
       message: `Unsupported JWT signing algorithm "${String(alg)}"`,
+    };
+  }
+
+  // LOW-05: Prevent cross-type JWT confusion (e.g. replaying `23pass+sd-jwt`, `23pass+kyc-evidence-jwt`,
+  // `at+jwt`, `kb+jwt`, or `dpop+jwt` as an Edge JWT) by requiring `typ === 'JWT'` whenever `typ` is present.
+  if (
+    protectedHeader.typ !== undefined &&
+    (typeof protectedHeader.typ !== 'string' || protectedHeader.typ !== 'JWT')
+  ) {
+    return {
+      valid: false,
+      code: 'invalid_claims',
+      message: `Unexpected Edge JWT header typ "${String(protectedHeader.typ)}" (expected "JWT")`,
     };
   }
 
@@ -726,8 +801,16 @@ export async function sealEdgeSessionToken(
   if (typeof claims.break_glass_code === 'string' && claims.break_glass_code.trim().length > 0) {
     compactPayload.break_glass_code = claims.break_glass_code.trim().slice(0, 48);
   }
-  if (claims.session_country && /^(?:[A-Z]{2}|T1)$/.test(claims.session_country)) {
-    compactPayload.session_country = claims.session_country;
+  const rawSessionCountry =
+    typeof claims.session_country === 'string'
+      ? claims.session_country.trim().toUpperCase()
+      : '';
+  if (
+    rawSessionCountry &&
+    rawSessionCountry !== 'XX' &&
+    /^(?:[A-Z]{2}|T1)$/.test(rawSessionCountry)
+  ) {
+    compactPayload.session_country = rawSessionCountry;
   }
   if (claims.session_au_vpn === true) {
     compactPayload.session_au_vpn = true;
@@ -989,9 +1072,20 @@ export async function unsealEdgeSessionToken(
     };
   }
 
+  const rawSessionCountry =
+    typeof payload.session_country === 'string'
+      ? payload.session_country.trim().toUpperCase()
+      : undefined;
+  if (rawSessionCountry === 'XX') {
+    return {
+      valid: false,
+      code: 'invalid_claims',
+      message: 'Sealed session cannot carry unknown session_country "XX"',
+    };
+  }
   const parsedSessionCountry =
-    typeof payload.session_country === 'string' && /^(?:[A-Z]{2}|T1)$/.test(payload.session_country)
-      ? payload.session_country
+    rawSessionCountry && /^(?:[A-Z]{2}|T1)$/.test(rawSessionCountry)
+      ? rawSessionCountry
       : undefined;
   const parsedSessionAuVpn = payload.session_au_vpn === true;
 
@@ -1056,30 +1150,31 @@ export async function unsealEdgeSessionToken(
 const PROBE_MAX_CLOCK_SKEW_SEC = 300;
 const PROBE_NONCE_RE = /^[A-Za-z0-9_-]{16,64}$/;
 
-const probeHmacKeyCache = new Map<string, Promise<CryptoKey>>();
+const probeHmacKeyCache = new Map<string, CryptoKey>();
 
 async function importProbeHmacKey(secretKey: string): Promise<CryptoKey> {
   const secretBytes = encoder.encode(secretKey);
   const fingerprintBuf = await crypto.subtle.digest('SHA-256', secretBytes);
   const cacheKey = toBase64Url(new Uint8Array(fingerprintBuf));
-  let cached = probeHmacKeyCache.get(cacheKey);
+  const cached = probeHmacKeyCache.get(cacheKey);
   if (cached) {
     probeHmacKeyCache.delete(cacheKey);
     probeHmacKeyCache.set(cacheKey, cached);
     return cached;
   }
+  const imported = await crypto.subtle.importKey(
+    'raw',
+    secretBytes,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign', 'verify'],
+  );
   if (probeHmacKeyCache.size >= 32) {
     const oldest = probeHmacKeyCache.keys().next().value;
     if (oldest !== undefined) probeHmacKeyCache.delete(oldest);
   }
-  cached = crypto.subtle
-    .importKey('raw', secretBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify'])
-    .catch((err) => {
-      probeHmacKeyCache.delete(cacheKey);
-      throw err;
-    });
-  probeHmacKeyCache.set(cacheKey, cached);
-  return cached;
+  probeHmacKeyCache.set(cacheKey, imported);
+  return imported;
 }
 
 export interface CreateProbeChallengeOptions {
@@ -1263,10 +1358,15 @@ export async function verifyPass23WebhookSignature(
     const key = part.slice(0, eqIdx).trim();
     const val = part.slice(eqIdx + 1).trim();
     if (key === 't') {
-      const parsed = Number(val);
-      if (Number.isInteger(parsed) && parsed > 0) {
-        timestamp = parsed;
+      // LOW-08 (Internal Pentest #11): Require strict 1-12 ASCII decimal digits and reject duplicate `t=` parameters.
+      if (timestamp !== null || !/^\d{1,12}$/.test(val)) {
+        return { valid: false, reason: 'malformed_signature_header' };
       }
+      const parsed = Number.parseInt(val, 10);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        return { valid: false, reason: 'malformed_signature_header' };
+      }
+      timestamp = parsed;
     } else if (key === 'v1' && /^[0-9a-f]{64}$/i.test(val)) {
       if (v1Signatures.length < 8) {
         v1Signatures.push(val.toLowerCase());

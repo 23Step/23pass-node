@@ -29,6 +29,8 @@ export interface ProtectedRouteRule {
   min_identity_strength?: KycStrength;
   /** Optional per-route requirement for a verified non-exportable physical security key (FIDO2 / AAL3). */
   require_hardware_key?: boolean;
+  /** Optional per-route requirement for supplementary Australian Medicare Card verification (`au_medicare`). */
+  require_medicare?: boolean;
   /** Optional per-route opt-in enabling Biometric ID + 3D Face mode. */
   allow_biometric?: boolean;
   /** When true, turns off AU SMS/Bank rails on this route and runs Biometric ID + Face only. */
@@ -37,6 +39,8 @@ export interface ProtectedRouteRule {
   allowed_countries?: string[];
   /** Optional per-route allowed physical/IP location ISO-2 country filter (`['*']` Any Country default, `['AU']`, or specific ISO-2 codes). */
   allowed_physical_countries?: string[];
+  /** Optional per-route restrictive IP/CIDR range filter (`['*']` Any IP default, or explicit IPv4/IPv6 CIDR list). */
+  allowed_ip_ranges?: string[];
   /** Non-PII SHA-256 digest of the route's active Email Filter policy (if configured). */
   email_policy_hash?: string | null;
   /** Optional per-route minimum age override (`1..120`, `null` = explicitly disable site age gate, `undefined` = inherit). */
@@ -77,6 +81,10 @@ export interface Pass23EdgeJwtClaims {
   session_country?: string;
   /** True if the session cookie was verified while connected via an AU commercial VPN ASN. */
   session_au_vpn?: boolean;
+  /** Optional 43-char base64url SHA-256 digest binding a Route Guard callback token to the browser state cookie (MED-11). */
+  cb_state_hash?: string;
+  /** True when minted from a recovery-restricted `disallowDashboardLogin` portal session (HIGH-04). */
+  ddl?: boolean;
   token_use?: 'session' | 'callback' | 'sdk_action';
 }
 
@@ -93,12 +101,16 @@ export interface SdkPolicySnapshot {
   min_identity_strength: KycStrength;
   /** When true, routes require a verified non-exportable physical security key (`hwk: true`). */
   require_hardware_key?: boolean;
+  /** When true (and ID verification or biometric is active), routes require `au_medicare` scope. */
+  require_medicare?: boolean;
   allow_biometric?: boolean;
   biometric_only?: boolean;
   /** Site-level accepted ID/document ISO-2 country filter (`['AU']` default, `['*']` Global, or ISO-2 allowlist). */
   allowed_countries?: string[];
   /** Site-level allowed physical/IP location ISO-2 country filter (`['*']` Any Country default, `['AU']`, or ISO-2 allowlist). */
   allowed_physical_countries?: string[];
+  /** Site-level restrictive IP/CIDR range filter (`['*']` Any IP default, or explicit IPv4/IPv6 CIDR list). */
+  allowed_ip_ranges?: string[];
   /** Non-PII SHA-256 digest of the site's active Email Filter policy (null when off). */
   email_policy_hash?: string | null;
   /** Optional site-level default minimum age (`1..120`, or `null` when disabled). */
@@ -155,6 +167,7 @@ export interface SdkVerifyTokenResponse {
   session_max_age?: number;
   allowed_routes?: string[];
   break_glass_code?: string;
+  cb_state_hash?: string;
   token_use?: 'session' | 'callback' | 'sdk_action';
   jti?: string;
   issued_at?: string;
@@ -225,6 +238,12 @@ function parseProtectedRouteRule(raw: unknown): ProtectedRouteRule | null {
     requireHardwareKey = raw.require_hardware_key;
   }
 
+  let requireMedicare: boolean | undefined;
+  if (raw.require_medicare !== undefined) {
+    if (typeof raw.require_medicare !== 'boolean') return null;
+    requireMedicare = raw.require_medicare;
+  }
+
   let allowBiometric: boolean | undefined;
   if (raw.allow_biometric !== undefined) {
     if (typeof raw.allow_biometric !== 'boolean') return null;
@@ -239,12 +258,14 @@ function parseProtectedRouteRule(raw: unknown): ProtectedRouteRule | null {
 
   let allowedCountries: string[] | undefined;
   if (raw.allowed_countries !== undefined) {
-    if (!isStringArray(raw.allowed_countries) || raw.allowed_countries.length === 0 || raw.allowed_countries.length > 250) {
+    if (!isStringArray(raw.allowed_countries) || raw.allowed_countries.length > 250) {
       return null;
     }
     const cleanCountries = raw.allowed_countries
       .map((c) => c.trim().toUpperCase())
       .filter((c) => c === '*' || /^[A-Z]{2}$/.test(c));
+    // LOW-06 (Internal Pentest #7): Preserve explicit empty arrays as [] (fail-closed deny-all)
+    // matching allowed_physical_countries and Python/WordPress SDKs.
     allowedCountries = cleanCountries.includes('*')
       ? ['*']
       : Array.from(new Set(cleanCountries));
@@ -266,6 +287,20 @@ function parseProtectedRouteRule(raw: unknown): ProtectedRouteRule | null {
     allowedPhysicalCountries = cleanPhysical.includes('*')
       ? ['*']
       : Array.from(new Set(cleanPhysical));
+  }
+
+  let allowedIpRanges: string[] | undefined;
+  if (raw.allowed_ip_ranges !== undefined) {
+    if (!isStringArray(raw.allowed_ip_ranges) || raw.allowed_ip_ranges.length > 100) {
+      return null;
+    }
+    const cleanIpRanges = raw.allowed_ip_ranges
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0 && entry.length <= 128);
+    // Preserve explicit empty arrays as [] (fail-closed deny-all)
+    allowedIpRanges = cleanIpRanges.includes('*')
+      ? ['*']
+      : Array.from(new Set(cleanIpRanges));
   }
 
   let emailPolicyHash: string | null | undefined;
@@ -320,15 +355,69 @@ function parseProtectedRouteRule(raw: unknown): ProtectedRouteRule | null {
     ...(gatePolicy ? { gate_policy: gatePolicy } : {}),
     ...(minIdentityStrength ? { min_identity_strength: minIdentityStrength } : {}),
     ...(requireHardwareKey !== undefined ? { require_hardware_key: requireHardwareKey } : {}),
+    ...(requireMedicare !== undefined ? { require_medicare: requireMedicare } : {}),
     ...(allowBiometric !== undefined ? { allow_biometric: allowBiometric } : {}),
     ...(biometricOnly !== undefined ? { biometric_only: biometricOnly } : {}),
     ...(allowedCountries ? { allowed_countries: allowedCountries } : {}),
     ...(allowedPhysicalCountries ? { allowed_physical_countries: allowedPhysicalCountries } : {}),
+    ...(allowedIpRanges ? { allowed_ip_ranges: allowedIpRanges } : {}),
     ...(emailPolicyHash !== undefined ? { email_policy_hash: emailPolicyHash } : {}),
     ...(minAge !== undefined ? { min_age: minAge } : {}),
     ...(requiredScopes ? { required_scopes: requiredScopes } : {}),
     unauth_action: unauthAction,
   };
+}
+
+/**
+ * P15-LOW-06: Strict canonical bare-origin validator shared by `parseSdkPolicySnapshot`,
+ * `normalizeOrigin`, and `resolveApiBase` (parity with WordPress P14-LOW-08).
+ */
+export function validateOutboundOrigin(raw: string, label = '23Pass origin'): string {
+  const rawTrimmed = raw.trim();
+  let end = rawTrimmed.length;
+  while (end > 0 && rawTrimmed.charCodeAt(end - 1) === 47 /* '/' */) {
+    end -= 1;
+  }
+  const trimmed = end === rawTrimmed.length ? rawTrimmed : rawTrimmed.slice(0, end);
+  if (!trimmed) {
+    throw new Error(`${label} must be a valid URL`);
+  }
+  if (trimmed.includes('@')) {
+    throw new Error(`${label} must not contain embedded credentials`);
+  }
+  if (/[\u0000-\u0020\u007f\\?#]/.test(trimmed)) {
+    throw new Error(`${label} must be a bare origin without credentials, path, query, or fragment`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`${label} must be a valid URL`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`${label} must not contain embedded credentials`);
+  }
+  if (parsed.pathname !== '/' || parsed.search || parsed.hash) {
+    throw new Error(`${label} must be a bare origin without path, query, or fragment`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!host) {
+    throw new Error(`${label} must include a valid hostname`);
+  }
+  const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
+    throw new Error(`${label} must use https:// (http:// is allowed only for localhost)`);
+  }
+  return parsed.origin;
+}
+
+const SAFE_POLICY_HOSTNAME_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*|\[[0-9a-f:]+\])(?::[0-9]{1,5})?$/i;
+
+export function isSafePolicyHostname(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 255) return false;
+  if (/[\u0000-\u0020\u007f\\/@?#]/.test(trimmed)) return false;
+  return SAFE_POLICY_HOSTNAME_RE.test(trimmed);
 }
 
 /**
@@ -341,7 +430,7 @@ export function parseSdkPolicySnapshot(raw: unknown): SdkPolicySnapshot | null {
   if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) return null;
 
   if (typeof raw.site_key !== 'string' || raw.site_key.length === 0) return null;
-  if (typeof raw.hostname !== 'string' || raw.hostname.length === 0) return null;
+  if (typeof raw.hostname !== 'string' || !isSafePolicyHostname(raw.hostname)) return null;
   if (typeof raw.display_name !== 'string' || raw.display_name.length === 0) return null;
   if (raw.status !== 'active' && raw.status !== 'disabled') return null;
   if (raw.mode !== 'enforce' && raw.mode !== 'monitor') return null;
@@ -370,6 +459,10 @@ export function parseSdkPolicySnapshot(raw: unknown): SdkPolicySnapshot | null {
     return null;
   }
   const requireHardwareKey = raw.require_hardware_key === true;
+  if (raw.require_medicare !== undefined && typeof raw.require_medicare !== 'boolean') {
+    return null;
+  }
+  const requireMedicare = raw.require_medicare === true;
   const allowBiometric = raw.allow_biometric === true;
   const biometricOnly = raw.biometric_only === true;
   let allowedCountries: string[] | undefined;
@@ -391,6 +484,16 @@ export function parseSdkPolicySnapshot(raw: unknown): SdkPolicySnapshot | null {
     allowedPhysicalCountries = cleanPhysical.includes('*')
       ? ['*']
       : Array.from(new Set(cleanPhysical));
+  }
+  let allowedIpRanges: string[] | undefined;
+  if (raw.allowed_ip_ranges !== undefined) {
+    if (!isStringArray(raw.allowed_ip_ranges) || raw.allowed_ip_ranges.length > 100) return null;
+    const cleanIpRanges = raw.allowed_ip_ranges
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0 && entry.length <= 128);
+    allowedIpRanges = cleanIpRanges.includes('*')
+      ? ['*']
+      : Array.from(new Set(cleanIpRanges));
   }
   const emailPolicyHash =
     typeof raw.email_policy_hash === 'string' && raw.email_policy_hash.trim().length > 0
@@ -423,8 +526,9 @@ export function parseSdkPolicySnapshot(raw: unknown): SdkPolicySnapshot | null {
     return null;
   }
   if (typeof raw.auth_origin !== 'string') return null;
+  let validatedAuthOrigin: string;
   try {
-    new URL(raw.auth_origin);
+    validatedAuthOrigin = validateOutboundOrigin(raw.auth_origin, '23Pass policy auth_origin');
   } catch {
     return null;
   }
@@ -496,10 +600,12 @@ export function parseSdkPolicySnapshot(raw: unknown): SdkPolicySnapshot | null {
     gate_policy: raw.gate_policy,
     min_identity_strength: raw.min_identity_strength,
     ...(requireHardwareKey ? { require_hardware_key: true } : {}),
+    require_medicare: requireMedicare,
     ...(allowBiometric ? { allow_biometric: true } : {}),
     ...(biometricOnly ? { biometric_only: true } : {}),
     ...(allowedCountries ? { allowed_countries: allowedCountries } : {}),
     ...(allowedPhysicalCountries ? { allowed_physical_countries: allowedPhysicalCountries } : {}),
+    ...(allowedIpRanges ? { allowed_ip_ranges: allowedIpRanges } : {}),
     ...(emailPolicyHash ? { email_policy_hash: emailPolicyHash } : {}),
     ...(minAge !== null ? { min_age: minAge } : {}),
     ...(ageRequireId ? { age_require_id: true } : {}),
@@ -510,7 +616,7 @@ export function parseSdkPolicySnapshot(raw: unknown): SdkPolicySnapshot | null {
     allowed_bot_categories: raw.allowed_bot_categories,
     bypass_paths: raw.bypass_paths,
     ip_allowlist: raw.ip_allowlist,
-    auth_origin: raw.auth_origin,
+    auth_origin: validatedAuthOrigin,
     ...(isRecord(raw.entitlements) ? { entitlements: raw.entitlements } : {}),
     jwks: { keys: jwkKeys },
     au_vpn_asns: auVpnAsns,
