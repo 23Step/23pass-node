@@ -2,8 +2,42 @@ import { createLocalJWKSet, jwtVerify } from 'jose';
 import { PASS23_DEFAULT_AUTH_ORIGIN } from './constants.js';
 import { toBase64Url, type JSONWebKeySet } from './crypto.js';
 import { isCloudflareWorkersRuntime } from './geo-ip.js';
-import { normalizeKycStrength, satisfiesIdentityStrength, stripTrailingChar } from './route-matcher.js';
-import type { KycStrength, RecordsMatchStatus } from './types.js';
+import { normalizeKycStrength, satisfiesIdentityStrength } from './route-matcher.js';
+import { validateOutboundOrigin, type KycStrength, type RecordsMatchStatus } from './types.js';
+
+export type Pass23SocialProvider = 'google' | 'microsoft' | 'github';
+
+const ALLOWED_SOCIAL_PROVIDERS = new Set<Pass23SocialProvider>(['google', 'microsoft', 'github']);
+
+/**
+ * Invokes `globalThis.fetch` without receiver binding so Cloudflare Workers (`workerd`)
+ * never throws `TypeError: Illegal invocation`.
+ */
+const defaultFetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
+
+function normalizeSocialProvider(raw: unknown): Pass23SocialProvider | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.trim().toLowerCase();
+  return ALLOWED_SOCIAL_PROVIDERS.has(cleaned as Pass23SocialProvider)
+    ? (cleaned as Pass23SocialProvider)
+    : undefined;
+}
+
+function resolveSocialProviderClaim(payload: Record<string, unknown>): Pass23SocialProvider | undefined {
+  const direct = normalizeSocialProvider(payload.social_provider);
+  if (direct) return direct;
+  const lane = typeof payload.kyc_lane === 'string' ? payload.kyc_lane.trim().toLowerCase() : '';
+  if (lane.startsWith('social_')) {
+    const fromLane = normalizeSocialProvider(lane.slice('social_'.length));
+    if (fromLane) return fromLane;
+  }
+  const acr = typeof payload.acr === 'string' ? payload.acr.trim().toLowerCase() : '';
+  if (acr.startsWith('urn:23pass:social:')) {
+    const fromAcr = normalizeSocialProvider(acr.slice('urn:23pass:social:'.length));
+    if (fromAcr) return fromAcr;
+  }
+  return undefined;
+}
 
 export interface Pass23PkcePair {
   /** High-entropy PKCE verifier — store in an httpOnly cookie/session and submit to `/oidc/token`. */
@@ -30,8 +64,10 @@ export interface BuildPass23LoginUrlOptions {
   minStrength?: KycStrength;
   /** Optional physical FIDO2 USB/NFC security key (AAL3 / 4FA) requirement, encoded into `acr_values`. */
   requireHardwareKey?: boolean;
-  /** Optional OIDC `prompt` parameter (e.g. `'login'`). */
+  /** Optional OIDC `prompt` parameter (e.g. `'login'`, `'select_account'`, `'consent'`, `'none'`). */
   prompt?: string;
+  /** Optional 1-click social login provider hint (`'google' | 'microsoft' | 'github'`). */
+  socialProvider?: Pass23SocialProvider;
   /** Optional Connected Customer Org ID, `external_org_id`, or slug for brokered Enterprise SSO. */
   organization?: string;
   /** Optional email hint for Home Realm Discovery (auto-routes matching verified corporate domains to Enterprise SSO). */
@@ -47,6 +83,7 @@ export interface CreatePass23LoginRequestOptions {
   minStrength?: KycStrength;
   requireHardwareKey?: boolean;
   prompt?: string;
+  socialProvider?: Pass23SocialProvider;
   organization?: string;
   loginHint?: string;
   state?: string;
@@ -90,6 +127,8 @@ export interface Pass23LoginClaims {
   name?: string;
   /** True when authenticated via a brokered Enterprise SSO Connected Customer Org IdP. */
   sso_authenticated?: boolean;
+  /** Upstream social login provider when authenticated via 23Pass Social Login (`'google' | 'microsoft' | 'github'`). */
+  social_provider?: Pass23SocialProvider;
   /** Connected Customer Org ID (`corg_...`) when brokered via Enterprise SSO. */
   org_id?: string;
   /** Downstream platform's own workspace/org ID mapped onto the Connected Customer Org. */
@@ -111,16 +150,17 @@ export interface Pass23LoginClaims {
 export interface Pass23LoginUserInfo {
   sub: string;
   kyc_verified: boolean;
-  kyc_strength: KycStrength;
+  kyc_strength: KycStrength | 'none';
   records_match_status?: RecordsMatchStatus;
   hardware_key_verified?: boolean;
   kyc_lane: string;
-  country: string;
+  country?: string;
   verified_factors: string[];
   email?: string;
   email_verified?: boolean;
   name?: string;
   sso_authenticated?: boolean;
+  social_provider?: Pass23SocialProvider;
   org_id?: string;
   external_org_id?: string | null;
   org_name?: string;
@@ -146,6 +186,12 @@ export interface VerifyPass23LoginIdTokenOptions {
   requireHardwareKey?: boolean;
   /** When true, accepts brokered Enterprise SSO `idp_only` tokens where `sso_authenticated === true` and `kyc_verified === false`. */
   allowIdpOnlySso?: boolean;
+  /**
+   * When true, accepts 23Pass social-only OIDC login tokens (`social_provider` in `'google' | 'microsoft' | 'github'`
+   * with `email_verified !== false` and `kyc_verified === false`). Never weakens `minStrength` or `requireHardwareKey`
+   * when those step-up requirements are set.
+   */
+  allowSocialLogin?: boolean;
   /** Optional pre-fetched RS256 OIDC JWKS (skips network fetch to `/.well-known/oidc-jwks.json`). */
   jwks?: JSONWebKeySet;
   /** Optional custom fetch implementation (for tests or proxies). */
@@ -175,6 +221,11 @@ export interface ExchangePass23LoginCodeOptions {
   requireHardwareKey?: boolean;
   /** When true, accepts brokered Enterprise SSO `idp_only` tokens where `sso_authenticated === true` and `kyc_verified === false`. */
   allowIdpOnlySso?: boolean;
+  /**
+   * When true, accepts 23Pass social-only OIDC login tokens (`social_provider` in `'google' | 'microsoft' | 'github'`
+   * with `email_verified !== false` and `kyc_verified === false`). Never weakens `minStrength` or `requireHardwareKey`.
+   */
+  allowSocialLogin?: boolean;
   /** Optional issuer origin override (defaults to `https://auth.23pass.com`). */
   authOrigin?: string;
   /** Optional pre-fetched RS256 OIDC JWKS (skips network fetch). */
@@ -218,22 +269,7 @@ const oidcJwksCache = new Map<
 const oidcJwksInflight = new Map<string, Promise<ReturnType<typeof createLocalJWKSet>>>();
 
 function normalizeIssuer(raw?: string): string {
-  const candidate = stripTrailingChar((raw || PASS23_DEFAULT_AUTH_ORIGIN).trim(), '/');
-  let parsed: URL;
-  try {
-    parsed = new URL(candidate);
-  } catch {
-    throw new Error('23Pass Login authOrigin must be a valid URL');
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error('23Pass Login authOrigin must not contain embedded credentials');
-  }
-  const host = parsed.hostname.toLowerCase();
-  const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
-  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
-    throw new Error('23Pass Login authOrigin must use https:// (http:// is allowed only for localhost)');
-  }
-  return parsed.origin;
+  return validateOutboundOrigin(raw || PASS23_DEFAULT_AUTH_ORIGIN, '23Pass Login authOrigin');
 }
 
 function randomBase64Url(byteLength: number): string {
@@ -406,6 +442,15 @@ export function buildPass23LoginUrl(options: BuildPass23LoginUrlOptions): string
   if (options.prompt?.trim()) {
     url.searchParams.set('prompt', options.prompt.trim());
   }
+  if (options.socialProvider !== undefined) {
+    const normalizedProvider = normalizeSocialProvider(options.socialProvider);
+    if (!normalizedProvider) {
+      throw new Error(
+        `23Pass Login socialProvider must be one of "google", "microsoft", or "github" (got "${String(options.socialProvider)}")`,
+      );
+    }
+    url.searchParams.set('social_provider', normalizedProvider);
+  }
   if (options.organization?.trim()) {
     url.searchParams.set('organization', options.organization.trim());
   }
@@ -436,6 +481,7 @@ export async function createPass23LoginRequest(
     minStrength: options.minStrength,
     requireHardwareKey: options.requireHardwareKey,
     prompt: options.prompt,
+    socialProvider: options.socialProvider,
     organization: options.organization,
     loginHint: options.loginHint,
     authOrigin: issuer,
@@ -463,7 +509,7 @@ export async function verifyPass23LoginIdToken(
   if (!clientId) throw new Error('23Pass Login clientId is required');
 
   const issuer = normalizeIssuer(options.authOrigin);
-  const fetchImpl = options.fetchImpl ?? fetch;
+  const fetchImpl = options.fetchImpl ?? defaultFetch;
   const timeoutMs = options.timeoutMs ?? 5000;
 
   const verifyWithResolver = async (resolver: ReturnType<typeof createLocalJWKSet>) =>
@@ -471,6 +517,7 @@ export async function verifyPass23LoginIdToken(
       algorithms: ['RS256'],
       issuer,
       audience: clientId,
+      clockTolerance: 30,
       requiredClaims: ['exp', 'iat', 'sub'],
       ...(options.currentDate ? { currentDate: options.currentDate } : {}),
     });
@@ -493,7 +540,20 @@ export async function verifyPass23LoginIdToken(
     }
   }
 
+  // LOW-12: Reject unexpected non-JWT `typ` headers (e.g. `at+jwt`, `23pass+sd-jwt`) to prevent JWT type confusion.
+  const headerTyp = verified.protectedHeader.typ;
+  if (headerTyp !== undefined && (typeof headerTyp !== 'string' || headerTyp.toUpperCase() !== 'JWT')) {
+    throw new Error(`Unexpected 23Pass Login id_token typ "${String(headerTyp)}" (expected "JWT")`);
+  }
+
   const payload = verified.payload as Record<string, unknown>;
+  const nowSec = Math.floor((options.currentDate ? options.currentDate.getTime() : Date.now()) / 1000);
+  if (typeof payload.iat !== 'number' || !Number.isFinite(payload.iat) || payload.iat <= 0) {
+    throw new Error('23Pass Login id_token is missing a valid positive iat claim');
+  }
+  if (payload.iat > nowSec + 30) {
+    throw new Error('23Pass Login id_token iat is in the future');
+  }
   // OIDC Core §3.1.3.7: validate azp when multiple audiences are present (or whenever azp is present)
   if (Array.isArray(payload.aud) && payload.aud.length > 1) {
     if (typeof payload.azp !== 'string' || payload.azp !== clientId) {
@@ -518,9 +578,16 @@ export async function verifyPass23LoginIdToken(
       throw new Error('23Pass Login id_token nonce mismatch');
     }
   }
+  const socialProvider = resolveSocialProviderClaim(payload);
   const isIdpOnlySso = options.allowIdpOnlySso === true && payload.sso_authenticated === true;
+  const isSocialOnlyCandidate = options.allowSocialLogin === true && Boolean(socialProvider);
   if (payload.kyc_verified !== true && !isIdpOnlySso) {
-    throw new Error('23Pass Login id_token is not kyc_verified');
+    if (!isSocialOnlyCandidate) {
+      throw new Error('23Pass Login id_token is not kyc_verified');
+    }
+    if (payload.email_verified === false) {
+      throw new Error('23Pass Login social id_token requires a verified email address');
+    }
   }
 
   const kycVerified = payload.kyc_verified === true;
@@ -530,10 +597,12 @@ export async function verifyPass23LoginIdToken(
         typeof payload.kyc_strength === 'string' ? payload.kyc_strength : undefined,
         'lite',
       );
+  // MED-13 (Internal Pentest #11): Enforce `minStrength` unconditionally whenever specified so
+  // combining `allowIdpOnlySso: true` with `minStrength` never accepts unverified IdP-only SSO
+  // while rejecting higher-assurance Lite/Standard KYC+SSO tokens.
   if (
     options.minStrength &&
-    !(isIdpOnlySso && !kycVerified) &&
-    (kycStrength === 'none' || !satisfiesIdentityStrength(kycStrength, options.minStrength))
+    (!kycVerified || kycStrength === 'none' || !satisfiesIdentityStrength(kycStrength, options.minStrength))
   ) {
     throw new Error(
       `23Pass Login assurance strength "${kycStrength}" does not meet required "${options.minStrength}"`,
@@ -587,7 +656,12 @@ export async function verifyPass23LoginIdToken(
     ...(typeof payload.hardware_key_verified === 'boolean'
       ? { hardware_key_verified: hardwareKeyVerified }
       : {}),
-    kyc_lane: typeof payload.kyc_lane === 'string' ? payload.kyc_lane : 'default_id_sms',
+    kyc_lane:
+      typeof payload.kyc_lane === 'string' && payload.kyc_lane.trim()
+        ? payload.kyc_lane.trim()
+        : kycVerified
+          ? 'default_id_sms'
+          : 'none',
     ...(typeof payload.country === 'string' && payload.country.trim()
       ? { country: payload.country.trim() }
       : kycVerified
@@ -600,6 +674,7 @@ export async function verifyPass23LoginIdToken(
     ...(parsedEmailVerified !== undefined ? { email_verified: parsedEmailVerified } : {}),
     ...(typeof payload.name === 'string' && payload.name.trim() ? { name: payload.name.trim() } : {}),
     ...(payload.sso_authenticated === true ? { sso_authenticated: true } : {}),
+    ...(socialProvider ? { social_provider: socialProvider } : {}),
     ...(typeof payload.org_id === 'string' ? { org_id: payload.org_id } : {}),
     ...(payload.external_org_id === null || typeof payload.external_org_id === 'string'
       ? { external_org_id: payload.external_org_id }
@@ -634,7 +709,7 @@ export async function exchangePass23LoginCode(
   if (!codeVerifier) throw new Error('23Pass Login requires a non-empty PKCE codeVerifier');
 
   const issuer = normalizeIssuer(options.authOrigin);
-  const fetchImpl = options.fetchImpl ?? fetch;
+  const fetchImpl = options.fetchImpl ?? defaultFetch;
   const timeoutMs = options.timeoutMs ?? 8000;
 
   const body = new URLSearchParams();
@@ -684,6 +759,7 @@ export async function exchangePass23LoginCode(
     minStrength: options.minStrength,
     requireHardwareKey: options.requireHardwareKey,
     allowIdpOnlySso: options.allowIdpOnlySso,
+    allowSocialLogin: options.allowSocialLogin,
     jwks: options.jwks,
     fetchImpl,
     timeoutMs,
@@ -710,7 +786,7 @@ export async function fetchPass23LoginUserInfo(
   if (!accessToken) throw new Error('23Pass Login accessToken is required');
 
   const issuer = normalizeIssuer(options.authOrigin);
-  const fetchImpl = options.fetchImpl ?? fetch;
+  const fetchImpl = options.fetchImpl ?? defaultFetch;
   const timeoutMs = options.timeoutMs ?? 5000;
 
   const res = await fetchWithTimeout(
@@ -745,21 +821,37 @@ export async function fetchPass23LoginUserInfo(
   const parsedUserInfoEmailVerified =
     typeof json.email_verified === 'boolean' ? json.email_verified : undefined;
 
+  const kycVerified = json.kyc_verified === true;
+  const kycStrength: KycStrength | 'none' = !kycVerified
+    ? 'none'
+    : normalizeKycStrength(
+        typeof json.kyc_strength === 'string' ? json.kyc_strength : undefined,
+        'lite',
+      );
+
+  const socialProvider = resolveSocialProviderClaim(json);
+
   return {
     sub: json.sub,
-    kyc_verified: json.kyc_verified === true,
-    kyc_strength: normalizeKycStrength(
-      typeof json.kyc_strength === 'string' ? json.kyc_strength : undefined,
-      'lite',
-    ),
+    kyc_verified: kycVerified,
+    kyc_strength: kycStrength,
     ...(parsedUserInfoRecordsMatchStatus
       ? { records_match_status: parsedUserInfoRecordsMatchStatus }
       : {}),
     ...(typeof json.hardware_key_verified === 'boolean'
       ? { hardware_key_verified: json.hardware_key_verified }
       : {}),
-    kyc_lane: typeof json.kyc_lane === 'string' ? json.kyc_lane : 'default_id_sms',
-    country: typeof json.country === 'string' ? json.country : 'AU',
+    kyc_lane:
+      typeof json.kyc_lane === 'string' && json.kyc_lane.trim()
+        ? json.kyc_lane.trim()
+        : kycVerified
+          ? 'default_id_sms'
+          : 'none',
+    ...(typeof json.country === 'string' && json.country.trim()
+      ? { country: json.country.trim() }
+      : kycVerified
+        ? { country: 'AU' }
+        : {}),
     verified_factors: Array.isArray(json.verified_factors)
       ? json.verified_factors.filter((x): x is string => typeof x === 'string')
       : [],
@@ -769,6 +861,7 @@ export async function fetchPass23LoginUserInfo(
       : {}),
     ...(typeof json.name === 'string' && json.name.trim() ? { name: json.name.trim() } : {}),
     ...(json.sso_authenticated === true ? { sso_authenticated: true } : {}),
+    ...(socialProvider ? { social_provider: socialProvider } : {}),
     ...(typeof json.org_id === 'string' ? { org_id: json.org_id } : {}),
     ...(json.external_org_id === null || typeof json.external_org_id === 'string'
       ? { external_org_id: json.external_org_id }
@@ -792,4 +885,48 @@ export async function fetchPass23LoginUserInfo(
     ...(typeof json.acr === 'string' ? { acr: json.acr } : {}),
     amr: Array.isArray(json.amr) ? json.amr.filter((x): x is string => typeof x === 'string') : [],
   };
+}
+
+export interface Pass23LoginStepUpOptions {
+  /** Minimum 23Pass identity assurance tier required (`'lite' | 'standard' | 'strong'`). */
+  minStrength?: KycStrength;
+  /** Require a verified physical FIDO2 security key (`hardware_key_verified === true`). */
+  requireHardwareKey?: boolean;
+}
+
+/**
+ * Returns true strictly when verified 23Pass Login claims represent a KYC-verified human session
+ * (rejecting social-only and IdP-only SSO sessions). Useful for gating sensitive actions when
+ * your app allows low-friction social login (`allowSocialLogin: true`) for general browsing.
+ */
+export function isPass23KycVerifiedClaims(
+  claims: Pick<Pass23LoginClaims, 'kyc_verified' | 'kyc_strength'>,
+): boolean {
+  return (
+    claims.kyc_verified === true &&
+    (claims.kyc_strength === 'lite' ||
+      claims.kyc_strength === 'standard' ||
+      claims.kyc_strength === 'strong')
+  );
+}
+
+/**
+ * Evaluates whether verified 23Pass Login claims satisfy a high-assurance step-up policy
+ * (KYC verification + optional `minStrength` + optional FIDO2 `requireHardwareKey`).
+ */
+export function satisfiesPass23LoginStepUp(
+  claims: Pick<Pass23LoginClaims, 'kyc_verified' | 'kyc_strength' | 'hardware_key_verified'>,
+  options: Pass23LoginStepUpOptions = {},
+): boolean {
+  if (!isPass23KycVerifiedClaims(claims)) {
+    return false;
+  }
+  const minStrength = options.minStrength ?? 'lite';
+  if (claims.kyc_strength === 'none' || !satisfiesIdentityStrength(claims.kyc_strength, minStrength)) {
+    return false;
+  }
+  if (options.requireHardwareKey && claims.hardware_key_verified !== true) {
+    return false;
+  }
+  return true;
 }

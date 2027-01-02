@@ -1,5 +1,4 @@
-import { stripTrailingChar } from './route-matcher.js';
-import type { KycStrength } from './types.js';
+import { validateOutboundOrigin, type KycStrength } from './types.js';
 
 export const DEFAULT_IDENTITY_API_ORIGIN = 'https://app.23pass.com.au';
 
@@ -8,13 +7,19 @@ export type Pass23IdentityDocumentType =
   | 'au_passport'
   | 'au_photo_card'
   | 'au_immicard'
-  | 'global_passport';
+  | 'global_passport'
+  | 'global_national_id'
+  | 'us_ca_driver_licence'
+  | 'uk_driver_licence'
+  | 'nz_driver_licence';
 
 export interface Pass23IdentityDvsConsent {
   version: string;
   recipient_name: string;
   purpose?: string;
   privacy_policy_url?: string;
+  alternative_verification_url?: string;
+  alternative_verification_note?: string;
 }
 
 export interface Pass23IdentitySessionOptions {
@@ -27,6 +32,8 @@ export interface Pass23IdentitySessionOptions {
   biometric_only?: boolean;
   allowed_countries?: string[];
   allowed_physical_countries?: string[];
+  allowed_ip_ranges?: string[];
+  ip_allowlist?: string[];
   email_filter?: Record<string, unknown>;
 }
 
@@ -58,7 +65,7 @@ export interface CreateIdentitySessionOptions {
   maxIdAgeDays?: number;
   /** Explicit IVS Act 2023 DVS disclosure consent metadata (required when requesting DVS scopes). */
   dvsConsent?: Pass23IdentityDvsConsent;
-  /** Configurable TTL in minutes for short-lived encrypted `disclosed_claims` (5–1440; default 15). */
+  /** Configurable TTL in minutes for burn-on-read encrypted `disclosed_claims` (1–15; default 15). */
   disclosedClaimsTtlMinutes?: number;
   /** Allow Biometric (Photo ID + 3D Selfie) mode without AU SMS/Bank. */
   allowBiometric?: boolean;
@@ -68,6 +75,10 @@ export interface CreateIdentitySessionOptions {
   allowedCountries?: string[];
   /** Allowed ISO-3166-1 alpha-2 physical/IP location countries (e.g. `['*']` Any Country default, `['AU']`, or custom ISO-2 list). */
   allowedPhysicalCountries?: string[];
+  /** Restrictive IP / CIDR range filter (e.g. `['*']` Any IP default, or explicit IPv4/IPv6 CIDR list). */
+  allowedIpRanges?: string[];
+  /** Trusted network IP/CIDR allowlist (exempts physical country / VPN friction while still requiring full identity verification). */
+  ipAllowlist?: string[];
   /** Orthogonal email filter policy. */
   emailFilter?: Record<string, unknown>;
   /** Optional ID-verified minimum age (1–120). Defaults to 18 for `'age_check'`. */
@@ -88,6 +99,12 @@ export interface CreateIdentitySessionOptions {
   expectedAccountNumber?: string;
   /** Optional expected email address for `email:match` (verified via 23Pass OTP). */
   expectedEmail?: string;
+  /** Optional expected 10-digit AU Medicare card number for RAM-only `medicare:match` (`au_healthcare_medicare` capability; requires `expectedFullName`). */
+  expectedMedicareNumber?: string;
+  /** Optional expected AU Medicare IRN (`1`–`9`) paired with `expectedMedicareNumber`. */
+  expectedMedicareIrn?: string;
+  /** When true (default), `medicare:match` also matches reissued Medicare cards whose first 9 digits + IRN match. */
+  expectedMedicareAllowReissued?: boolean;
   /** Optional org-scoped pairwise subject (`p23id_...`) from a prior verified session to lock repeat checks to the exact same verified Australian human. */
   expectedPairwiseSub?: string;
   /** Optional Connected Customer Org ID (`corg_...` or `external_org_id`) for platform KYB enforcement & consent branding. */
@@ -158,11 +175,15 @@ export interface Pass23IdentityVerificationReport {
   };
   identity_match: Record<string, unknown> | null;
   disclosed_claims?: Record<string, unknown> | null;
+  disclosed_claims_consumed_at?: string | null;
+  disclosed_claims_burned?: boolean;
   consent_attestation?: {
     consented_at: string;
     consent_version: string;
     consent_text_hash: string;
     dvs_consent_included: boolean;
+    alternative_offered?: boolean;
+    alternative_verification_url?: string | null;
     purpose?: string | null;
     delegated_agent_name?: string | null;
     on_behalf_of_name?: string | null;
@@ -234,23 +255,10 @@ export interface IdentityApiCallOptions {
 }
 
 function resolveApiBase(apiOrigin?: string): string {
-  const candidate = stripTrailingChar((apiOrigin || DEFAULT_IDENTITY_API_ORIGIN).trim(), '/');
-  let parsed: URL;
-  try {
-    parsed = new URL(candidate);
-  } catch {
-    throw new Error('23Pass Identity apiOrigin must be a valid URL');
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error('23Pass Identity apiOrigin must not contain embedded credentials');
-  }
-  const host = parsed.hostname.toLowerCase();
-  const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
-  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
-    throw new Error('23Pass Identity apiOrigin must use https:// (http:// is allowed only for localhost)');
-  }
-  return stripTrailingChar(`${parsed.origin}${parsed.pathname}`, '/');
+  return validateOutboundOrigin(apiOrigin || DEFAULT_IDENTITY_API_ORIGIN, '23Pass Identity apiOrigin');
 }
+
+const defaultFetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
 
 async function identityApiRequest<T>(
   path: string,
@@ -261,7 +269,7 @@ async function identityApiRequest<T>(
   if (!secretKey) {
     throw new Error('23Pass Identity requires a non-empty secretKey');
   }
-  const fetchFn = options.fetchImpl ?? fetch;
+  const fetchFn = options.fetchImpl ?? defaultFetch;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), 10_000) : null;
   let res: Response;
@@ -318,6 +326,12 @@ export async function createIdentitySession(
   if (options.allowedPhysicalCountries) {
     body.allowed_physical_countries = options.allowedPhysicalCountries;
   }
+  if (options.allowedIpRanges) {
+    body.allowed_ip_ranges = options.allowedIpRanges;
+  }
+  if (options.ipAllowlist) {
+    body.ip_allowlist = options.ipAllowlist;
+  }
   if (options.emailFilter) body.email_filter = options.emailFilter;
   if (options.minAge !== undefined) body.min_age = options.minAge;
   if (options.requiredScopes) body.required_scopes = options.requiredScopes;
@@ -328,6 +342,11 @@ export async function createIdentitySession(
   if (options.expectedBsb) body.expected_bsb = options.expectedBsb;
   if (options.expectedAccountNumber) body.expected_account_number = options.expectedAccountNumber;
   if (options.expectedEmail) body.expected_email = options.expectedEmail;
+  if (options.expectedMedicareNumber) body.expected_medicare_number = options.expectedMedicareNumber;
+  if (options.expectedMedicareIrn) body.expected_medicare_irn = options.expectedMedicareIrn;
+  if (options.expectedMedicareAllowReissued !== undefined) {
+    body.expected_medicare_allow_reissued = options.expectedMedicareAllowReissued;
+  }
   if (options.expectedPairwiseSub) body.expected_pairwise_sub = options.expectedPairwiseSub;
   if (options.onBehalfOf) body.on_behalf_of = options.onBehalfOf;
   if (options.maxVerificationTier) body.max_verification_tier = options.maxVerificationTier;
@@ -688,10 +707,13 @@ function timingSafeEqualHex(a: string, b: string): boolean {
 export async function verify23PassWebhookSignature(
   input: Verify23PassWebhookSignatureInput,
 ): Promise<Verify23PassWebhookSignatureResult> {
-  if (!input.signatureHeader) {
+  if (!input.signatureHeader || !input.signatureHeader.trim()) {
     return { valid: false, reason: 'missing_signature_header' };
   }
-  if (!input.webhookSecret) {
+  // LOW-08 (Internal Pentest #11): Trim webhookSecret consistently with signPass23WebhookPayload
+  // and reject empty/whitespace-only secrets.
+  const cleanSecret = typeof input.webhookSecret === 'string' ? input.webhookSecret.trim() : '';
+  if (!cleanSecret) {
     return { valid: false, reason: 'missing_webhook_secret' };
   }
 
@@ -703,12 +725,18 @@ export async function verify23PassWebhookSignature(
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
     if (k === 't') {
-      if (/^\d{1,12}$/.test(v)) {
-        const parsed = Number.parseInt(v, 10);
-        if (Number.isSafeInteger(parsed) && parsed > 0) timestamp = parsed;
+      if (timestamp !== null || !/^\d{1,12}$/.test(v)) {
+        return { valid: false, reason: 'malformed_signature_header' };
       }
+      const parsed = Number.parseInt(v, 10);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        return { valid: false, reason: 'malformed_signature_header' };
+      }
+      timestamp = parsed;
     } else if (k === 'v1' && /^[0-9a-f]{64}$/i.test(v)) {
-      signatures.push(v.toLowerCase());
+      if (signatures.length < 8) {
+        signatures.push(v.toLowerCase());
+      }
     }
   }
 
@@ -718,14 +746,15 @@ export async function verify23PassWebhookSignature(
 
   const now = input.nowUnixSeconds ?? Math.floor(Date.now() / 1000);
   const tolerance = input.toleranceSeconds ?? 300;
-  if (Math.abs(now - timestamp) > tolerance) {
+  // LOW-07 (Internal Pentest #6): Reject non-finite (NaN/Infinity) or negative tolerances fail-closed.
+  if (!Number.isFinite(tolerance) || tolerance < 0 || Math.abs(now - timestamp) > tolerance) {
     return { valid: false, reason: 'timestamp_out_of_tolerance', timestamp };
   }
 
   const encoder = new TextEncoder();
   const key = await crypto.subtle.importKey(
     'raw',
-    encoder.encode(input.webhookSecret),
+    encoder.encode(cleanSecret),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign'],

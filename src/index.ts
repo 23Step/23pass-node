@@ -27,6 +27,7 @@ import {
   SESSION_COOKIE_NAME,
 } from './constants.js';
 import {
+  CONFLICTING_EMAIL_POLICY_HASH_SENTINEL,
   buildProtectedRouteMatchPaths,
   canonicalizePathname,
   compileIpAllowlist,
@@ -43,11 +44,13 @@ import {
   normalizeHostname,
   normalizeKycStrength,
   normalizeUncollapsedPathname,
+  resolveSdkBiometricAndCountryPolicy,
   stripTrailingChar,
   sanitizeRelativeNextPath,
   satisfiesIdentityStrength,
   type CompiledIpAllowlist,
   type CompiledPathMatcher,
+  type NormalizedSdkBiometricPolicy,
 } from './route-matcher.js';
 import {
   DEFAULT_GEO_CACHE_MAX_ENTRIES,
@@ -63,6 +66,7 @@ import {
 } from './geo-ip.js';
 import {
   parseSdkPolicySnapshot,
+  validateOutboundOrigin,
   type GatePolicy,
   type KycStrength,
   type Pass23EdgeJwtClaims,
@@ -139,12 +143,14 @@ export {
   normalizeHostname,
   normalizeKycStrength,
   normalizeUncollapsedPathname,
+  resolveSdkBiometricAndCountryPolicy,
   stripTrailingChar,
   sanitizeRelativeNextPath,
   satisfiesIdentityStrength,
   type CompiledIpAllowlist,
   type CompiledPathMatcher,
   type CompiledRouteMatcher,
+  type NormalizedSdkBiometricPolicy,
 } from './route-matcher.js';
 export {
   DEFAULT_GEO_CACHE_MAX_ENTRIES,
@@ -182,6 +188,8 @@ export {
   exchangePass23LoginCode,
   fetchPass23LoginUserInfo,
   generatePass23PkcePair,
+  isPass23KycVerifiedClaims,
+  satisfiesPass23LoginStepUp,
   verifyPass23LoginIdToken,
   type BuildPass23LoginUrlOptions,
   type CreatePass23LoginRequestOptions,
@@ -189,9 +197,11 @@ export {
   type FetchPass23LoginUserInfoOptions,
   type Pass23LoginClaims,
   type Pass23LoginRequest,
+  type Pass23LoginStepUpOptions,
   type Pass23LoginTokenResult,
   type Pass23LoginUserInfo,
   type Pass23PkcePair,
+  type Pass23SocialProvider,
   type VerifyPass23LoginIdTokenOptions,
 } from './login.js';
 export {
@@ -251,10 +261,15 @@ export interface Pass23FallbackPolicy {
   gate_policy?: GatePolicy;
   min_identity_strength?: KycStrength;
   require_hardware_key?: boolean;
+  require_medicare?: boolean;
+  allow_biometric?: boolean;
+  biometric_only?: boolean;
   /** Optional site-level accepted ID/document ISO-2 country filter (`['AU']`, `['*']`, etc.). */
   allowed_countries?: string[];
   /** Optional site-level allowed physical/IP location ISO-2 country filter (`['*']` default, `['AU']`, etc.). */
   allowed_physical_countries?: string[];
+  /** Optional site-level restrictive IP/CIDR range filter (`['*']` default, or explicit IPv4/IPv6 CIDR list). */
+  allowed_ip_ranges?: string[];
   /** Optional site-level default minimum age (`1..120`, or `null` when disabled). */
   min_age?: number | null;
   /** When true, Lite (SMS/Bank) mode is disabled and age checks strictly require Photo ID (`age:<N>+`). */
@@ -270,10 +285,73 @@ export interface Pass23FallbackPolicy {
   au_vpn_asns?: number[];
 }
 
+export type Pass23LatencyAnomaly = 'none' | 'elevated' | 'high_for_au' | 'non_au_colo';
+
+const AU_CLOUDFLARE_COLOS: ReadonlySet<string> = new Set([
+  'SYD', 'MEL', 'BNE', 'PER', 'ADL', 'CBR', 'HBA', 'DRW', 'OOL', 'CNS',
+]);
+const TRANS_TASMAN_CLOUDFLARE_COLOS: ReadonlySet<string> = new Set(['AKL', 'CHC']);
+const AU_GEO_SATELLITE_ASNS: ReadonlySet<number> = new Set([
+  38285, 132839, 23974, 133480, 131199, 135262,
+]);
+const AU_EDGE_TCP_RTT_ELEVATED_MS = 90;
+const AU_EDGE_TCP_RTT_HIGH_MS = 140;
+
+function parseBoundedRttMs(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const num = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  if (!Number.isFinite(num) || num < 0 || num > 60_000) return null;
+  return Math.round(num);
+}
+
+function normalizeEdgeColo(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const upper = raw.trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(upper) ? upper : null;
+}
+
+function evaluateEdgeLatencyAnomaly(input: {
+  country: string;
+  asn: number | null;
+  edgeTcpRttMs: number | null;
+  edgeColo: string | null;
+}): { latencyAnomaly: Pass23LatencyAnomaly; suspectedStealthVpn: boolean } {
+  const isAu = input.country === 'AU';
+  const isGeoSat = input.asn !== null && AU_GEO_SATELLITE_ASNS.has(input.asn);
+  let anomaly: Pass23LatencyAnomaly = 'none';
+
+  if (isAu) {
+    if (input.edgeColo && !AU_CLOUDFLARE_COLOS.has(input.edgeColo)) {
+      anomaly = TRANS_TASMAN_CLOUDFLARE_COLOS.has(input.edgeColo) ? 'elevated' : 'non_au_colo';
+    }
+    if (!isGeoSat && input.edgeTcpRttMs !== null) {
+      if (input.edgeTcpRttMs >= AU_EDGE_TCP_RTT_HIGH_MS) {
+        if (anomaly !== 'non_au_colo') anomaly = 'high_for_au';
+      } else if (input.edgeTcpRttMs >= AU_EDGE_TCP_RTT_ELEVATED_MS && anomaly === 'none') {
+        anomaly = 'elevated';
+      }
+    }
+  } else if (
+    input.edgeColo &&
+    input.edgeTcpRttMs !== null &&
+    input.edgeTcpRttMs >= AU_EDGE_TCP_RTT_HIGH_MS
+  ) {
+    anomaly = 'elevated';
+  }
+
+  return {
+    latencyAnomaly: anomaly,
+    suspectedStealthVpn:
+      isAu && !isGeoSat && (anomaly === 'non_au_colo' || anomaly === 'high_for_au'),
+  };
+}
+
 export interface CloudflareRequestCf {
   country?: string;
   asn?: number | string;
   verifiedBotCategory?: string;
+  clientTcpRtt?: number;
+  colo?: string;
 }
 
 export interface CloudflareIncomingRequest extends Request {
@@ -317,6 +395,11 @@ export interface Pass23EvaluateOptions {
    * `new Request()`/`new URL()` are still inspected for `protect_listed` matching & `bypass_paths` refusal.
    */
   rawPathname?: string;
+  /**
+   * Optional additional HTTP method override verbs (e.g. `?_method=DELETE` forwarded by a proxy
+   * or sidecar) evaluated additively alongside wire method and `X-HTTP-Method-Override` headers (MED-13).
+   */
+  additionalMethods?: readonly string[];
 }
 
 export interface Pass23MiddlewareConfig {
@@ -355,6 +438,11 @@ export interface Pass23MiddlewareConfig {
    */
   trustForwardedHeadersWithoutPeerIp?: boolean;
   /**
+   * Number of trusted reverse proxies appending to `X-Forwarded-For` (default `1`, clamped `1..10`).
+   * Selects the exact trusted hop from the right without walking leftward past private/CGNAT hops.
+   */
+  trustedProxyHops?: number;
+  /**
    * Require a valid HMAC-signed `__Host-23pass_cb_state` cookie on browser `/__23pass/callback`
    * cookie issuance (Login CSRF defense). Defaults to `true` (break-glass passes and same-origin
    * `application/json` callbacks remain supported). Set `false` only for legacy stateless flows.
@@ -372,6 +460,15 @@ export interface Pass23MiddlewareConfig {
    * - `'none'`: ignores all geo headers and skips edge geo lookups.
    */
   trustedGeoProvider?: TrustedGeoProvider;
+  /**
+   * Explicitly opt in to trusting `X-23Pass-CF-*` edge headers (`X-23Pass-CF-Country`,
+   * `X-23Pass-CF-ASN`, `X-23Pass-CF-AU-VPN`, `X-23Pass-CF-TCP-RTT`, `X-23Pass-CF-Colo`).
+   * Standard orange-cloud Cloudflare passes client-supplied `X-23Pass-CF-*` headers straight
+   * through, so this defaults to `false` (MED-04). Enable ONLY when this origin sits strictly
+   * behind an authenticated 23Pass Cloudflare Worker hop that strips and re-injects them.
+   * Native Cloudflare Workers `request.cf` metadata is always trusted automatically.
+   */
+  trust23PassWorkerHeaders?: boolean;
   /** Enable/disable cached Cloudflare-edge `POST /api/v1/geo` lookups (default `true` when policy includes `geo_token`). */
   geoLookup?: boolean;
   /**
@@ -441,6 +538,14 @@ export interface Pass23RequestContext {
   userId?: string;
   breakGlassCode?: string;
   botCategory?: string;
+  /** Cloudflare kernel-measured client-to-edge TCP RTT in ms (absent on HTTP/3 QUIC). */
+  edgeTcpRttMs?: number | null;
+  /** 3-letter IATA airport code of the Cloudflare edge PoP (e.g. `SYD`, `MEL`, `LHR`). */
+  edgeColo?: string | null;
+  /** Coarse edge latency anomaly classification (`none` | `elevated` | `high_for_au` | `non_au_colo`). */
+  latencyAnomaly?: Pass23LatencyAnomaly;
+  /** True when an AU-geolocated connection exhibited non-AU PoP routing or offshore-range edge RTT. */
+  suspectedStealthVpn?: boolean;
   failOpenState?: 'standby' | 'triggered';
   failOpenReason?: string;
 }
@@ -459,6 +564,8 @@ export interface VerifyPass23TokenInput {
   requiredStrength?: KycStrength;
   requireHardwareKey?: boolean;
   requiredScopes?: string[];
+  pathname?: string;
+  method?: string;
   /**
    * Optional explicit fail-open override when `POST /api/v1/verify` is unreachable
    * (network error, timeout, or 5xx). When omitted, automatically follows the site's
@@ -476,6 +583,7 @@ export interface CompiledPolicyState {
   routeMatcher: ReturnType<typeof compileRouteMatcher>;
   bypassMatcher: CompiledPathMatcher;
   ipAllowlist: CompiledIpAllowlist;
+  allowedIpRanges: CompiledIpAllowlist | null;
   jwkResolver: LocalJwkResolver | null;
   auVpnAsns: Set<number>;
   allowedBotCategories: Set<string>;
@@ -495,22 +603,7 @@ export interface Pass23PolicyStatus {
 }
 
 function normalizeOrigin(raw?: string): string {
-  const candidate = stripTrailingChar((raw || PASS23_DEFAULT_AUTH_ORIGIN).trim(), '/');
-  let parsed: URL;
-  try {
-    parsed = new URL(candidate);
-  } catch {
-    throw new Error('23Pass authOrigin must be a valid URL');
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error('23Pass authOrigin must not contain embedded credentials');
-  }
-  const host = parsed.hostname.toLowerCase();
-  const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
-  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
-    throw new Error('23Pass authOrigin must use https:// (http:// is allowed only for localhost)');
-  }
-  return stripTrailingChar(`${parsed.origin}${parsed.pathname}`, '/');
+  return validateOutboundOrigin(raw || PASS23_DEFAULT_AUTH_ORIGIN, '23Pass authOrigin');
 }
 
 function normalizeOriginHeader(rawOrigin: string | null): string | null {
@@ -538,7 +631,7 @@ function parseCookies(cookieHeader: string | null): Map<string, string> {
     if (eq <= 0) continue;
     const key = part.slice(0, eq).trim();
     const value = part.slice(eq + 1).trim();
-    if (key) {
+    if (key && !map.has(key)) {
       try {
         map.set(key, decodeURIComponent(value));
       } catch {
@@ -608,8 +701,19 @@ function parsePositiveInt(raw: unknown): number | null {
   return null;
 }
 
+const VALID_HOST_HEADER_REGEX =
+  /^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*|\[[0-9a-fA-F:]+\])(?::(\d{1,5}))?$/;
+
 function isSafeHostHeader(host: string): boolean {
-  return host.length > 0 && host.length <= 255 && !/[\s/\\?#@]/.test(host);
+  if (!host || host.length > 255) return false;
+  if (/[\s/\\?#@\x00-\x1f\x7f]/.test(host)) return false;
+  const match = VALID_HOST_HEADER_REGEX.exec(host);
+  if (!match) return false;
+  if (match[1] !== undefined) {
+    const port = Number.parseInt(match[1], 10);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  }
+  return true;
 }
 
 function pickRightmostForwardedValue(raw: string | null): string {
@@ -663,12 +767,19 @@ function resolveEffectiveRequestUrl(
   }
 
   if (rawForwardedProto === 'https' || rawForwardedProto === 'http') {
-    if (
-      trustForwardedHost ||
-      trustedHostApplied ||
-      (url.protocol === 'http:' && rawForwardedProto === 'https' && !isLocalHostname(url.host))
+    if (trustForwardedHost) {
+      // MED-09 (Internal Pentest #6): Never downgrade a non-local HTTPS request to HTTP.
+      if (!(url.protocol === 'https:' && rawForwardedProto === 'http' && !isLocalHostname(url.host))) {
+        url.protocol = `${rawForwardedProto}:`;
+      }
+    } else if (
+      rawForwardedProto === 'https' &&
+      url.protocol === 'http:' &&
+      (trustedHostApplied || !isLocalHostname(url.host))
     ) {
-      url.protocol = `${rawForwardedProto}:`;
+      // MED-09 (Internal Pentest #6): When trustForwardedHost === false, allow http -> https
+      // TLS-termination upgrades only; never let untrusted X-Forwarded-Proto: http downgrade https.
+      url.protocol = 'https:';
     }
   }
 
@@ -705,6 +816,8 @@ function extractClientGeo(
   trustedGeoProvider: TrustedGeoProvider = 'auto',
   peerIp?: string,
   trustForwardedWithoutPeerIp = false,
+  trust23PassWorkerHeaders = false,
+  trustedProxyHops = 1,
 ): {
   country: string;
   asn: number | null;
@@ -716,6 +829,8 @@ function extractClientGeo(
   hasNativeCf: boolean;
   usedDevHeader: boolean;
   edgeHeaderAuVpn: boolean;
+  edgeTcpRttMs: number | null;
+  edgeColo: string | null;
 } {
   const headers = request.headers;
   const cf = request.cf;
@@ -742,7 +857,9 @@ function extractClientGeo(
   } else {
     const candidateHeaderNames: readonly string[] =
       trustedGeoProvider === 'cloudflare'
-        ? ['CF-IPCountry', PASS23_HEADERS.CF_COUNTRY]
+        ? trust23PassWorkerHeaders
+          ? ['CF-IPCountry', PASS23_HEADERS.CF_COUNTRY]
+          : ['CF-IPCountry']
         : trustedGeoProvider === 'vercel'
           ? ['X-Vercel-IP-Country']
           : trustedGeoProvider === 'cloudfront'
@@ -751,7 +868,7 @@ function extractClientGeo(
               ? ['X-Client-Geo-Country', 'X-AppEngine-Country']
               : [
                   'CF-IPCountry',
-                  PASS23_HEADERS.CF_COUNTRY,
+                  ...(trust23PassWorkerHeaders ? [PASS23_HEADERS.CF_COUNTRY] : []),
                   'X-Vercel-IP-Country',
                   'CloudFront-Viewer-Country',
                   'X-Client-Geo-Country',
@@ -796,7 +913,11 @@ function extractClientGeo(
   } else if (nativeCfAsn !== null) {
     pushAsn(nativeCfAsn);
   } else if (trustedGeoProvider === 'cloudflare') {
-    pushAsn(parsePositiveInt(headers.get(PASS23_HEADERS.CF_ASN)));
+    // MED-04: Standard orange-cloud Cloudflare passes client-supplied X-23Pass-CF-ASN straight through;
+    // only trust it when explicitly deployed behind an authenticated 23Pass Worker hop.
+    if (trust23PassWorkerHeaders) {
+      pushAsn(parsePositiveInt(headers.get(PASS23_HEADERS.CF_ASN)));
+    }
   } else if (
     trustedGeoProvider === 'vercel' ||
     trustedGeoProvider === 'cloudfront' ||
@@ -804,7 +925,9 @@ function extractClientGeo(
   ) {
     pushAsn(parsePositiveInt(headers.get('X-Client-ASN')));
   } else {
-    pushAsn(parsePositiveInt(headers.get(PASS23_HEADERS.CF_ASN)));
+    if (trust23PassWorkerHeaders) {
+      pushAsn(parsePositiveInt(headers.get(PASS23_HEADERS.CF_ASN)));
+    }
     pushAsn(parsePositiveInt(headers.get('X-Client-ASN')));
   }
   const asn = asns[0] ?? null;
@@ -822,13 +945,41 @@ function extractClientGeo(
     trustedGeoProvider,
     hasNativeCf,
     trustForwardedWithoutPeerIp,
+    trustedProxyHops,
   );
   const clientIp = clientIpInfo?.normalizedIp ?? null;
   const usedAnyDevHeader = usedDevHeader || devAsn !== null;
   const edgeHeaderAuVpn =
     !usedAnyDevHeader &&
+    trust23PassWorkerHeaders &&
     (trustedGeoProvider === 'cloudflare' || trustedGeoProvider === 'auto') &&
     (headers.get(PASS23_HEADERS.CF_AU_VPN) ?? '').trim() === '1';
+
+  const devTcpRtt = allowDevHeaders
+    ? parseBoundedRttMs(headers.get(PASS23_HEADERS.DEV_TCP_RTT))
+    : null;
+  const nativeCfTcpRtt =
+    trustedGeoProvider === 'auto' || trustedGeoProvider === 'cloudflare'
+      ? parseBoundedRttMs(cf?.clientTcpRtt)
+      : null;
+  const headerCfTcpRtt =
+    trust23PassWorkerHeaders &&
+    (trustedGeoProvider === 'cloudflare' || trustedGeoProvider === 'auto')
+      ? parseBoundedRttMs(headers.get(PASS23_HEADERS.CF_TCP_RTT))
+      : null;
+  const edgeTcpRttMs = devTcpRtt ?? nativeCfTcpRtt ?? headerCfTcpRtt;
+
+  const devColo = allowDevHeaders ? normalizeEdgeColo(headers.get(PASS23_HEADERS.DEV_COLO)) : null;
+  const nativeCfColo =
+    trustedGeoProvider === 'auto' || trustedGeoProvider === 'cloudflare'
+      ? normalizeEdgeColo(cf?.colo)
+      : null;
+  const headerCfColo =
+    trust23PassWorkerHeaders &&
+    (trustedGeoProvider === 'cloudflare' || trustedGeoProvider === 'auto')
+      ? normalizeEdgeColo(headers.get(PASS23_HEADERS.CF_COLO))
+      : null;
+  const edgeColo = devColo ?? nativeCfColo ?? headerCfColo;
 
   return {
     country,
@@ -841,6 +992,8 @@ function extractClientGeo(
     hasNativeCf,
     usedDevHeader: usedAnyDevHeader,
     edgeHeaderAuVpn,
+    edgeTcpRttMs,
+    edgeColo,
   };
 }
 
@@ -868,12 +1021,23 @@ function buildSnapshotFromFallback(
     gate_policy: fallback.gate_policy ?? 'foreign_only',
     min_identity_strength: fallback.min_identity_strength ?? 'standard',
     ...(fallback.require_hardware_key ? { require_hardware_key: true } : {}),
-    ...(Array.isArray(fallback.allowed_countries) && fallback.allowed_countries.length > 0
+    ...(fallback.require_medicare !== undefined
+      ? { require_medicare: Boolean(fallback.require_medicare) }
+      : {}),
+    ...(fallback.allow_biometric !== undefined
+      ? { allow_biometric: Boolean(fallback.allow_biometric) }
+      : {}),
+    ...(fallback.biometric_only !== undefined
+      ? { biometric_only: Boolean(fallback.biometric_only) }
+      : {}),
+    ...(Array.isArray(fallback.allowed_countries)
       ? { allowed_countries: fallback.allowed_countries }
       : {}),
-    ...(Array.isArray(fallback.allowed_physical_countries) &&
-    fallback.allowed_physical_countries.length > 0
+    ...(Array.isArray(fallback.allowed_physical_countries)
       ? { allowed_physical_countries: fallback.allowed_physical_countries }
+      : {}),
+    ...(Array.isArray(fallback.allowed_ip_ranges)
+      ? { allowed_ip_ranges: fallback.allowed_ip_ranges }
       : {}),
     ...(validMinAge !== null ? { min_age: validMinAge } : {}),
     ...(fallback.age_require_id ? { age_require_id: true } : {}),
@@ -1023,7 +1187,10 @@ function findMissingEdgeScopes(
             ? grantedSet.has('verified_human') || grantedSet.has('au_human')
             : req === 'country:AU'
               ? grantedSet.has('country:AU') || grantedSet.has('au_human')
-              : grantedSet.has(req);
+              : req === 'au_human'
+                ? grantedSet.has('au_human') ||
+                  (grantedSet.has('verified_human') && grantedSet.has('country:AU'))
+                : grantedSet.has(req);
     if (!ok && !missing.includes(req)) {
       missing.push(req);
     }
@@ -1043,11 +1210,18 @@ function compilePolicy(snapshot: SdkPolicySnapshot, etag: string | null): Compil
       }
     }
   }
+  const siteAllowedIpRanges = Array.isArray(snapshot.allowed_ip_ranges)
+    ? snapshot.allowed_ip_ranges
+    : ['*'];
+  const compiledAllowedIpRanges = siteAllowedIpRanges.includes('*')
+    ? null
+    : compileIpAllowlist(siteAllowedIpRanges);
   return {
     snapshot,
     routeMatcher: compileRouteMatcher(snapshot.protected_routes),
     bypassMatcher: compilePathMatcher(snapshot.bypass_paths),
     ipAllowlist: compileIpAllowlist(snapshot.ip_allowlist),
+    allowedIpRanges: compiledAllowedIpRanges,
     jwkResolver,
     auVpnAsns: new Set<number>(snapshot.au_vpn_asns ?? []),
     allowedBotCategories: new Set<string>(
@@ -1108,6 +1282,12 @@ function rememberVerifyFailOpen(cacheKey: string, value: boolean): void {
 }
 
 /**
+ * Invokes `globalThis.fetch` without binding to a class instance receiver so Cloudflare Workers
+ * (`workerd`) never throws `TypeError: Illegal invocation`.
+ */
+const defaultFetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
+
+/**
  * Action Guard server-side helper: verifies a one-time `23pass_token` submitted by the browser SDK
  * against `POST https://auth.23pass.com/api/v1/verify` with zero local crypto setup.
  */
@@ -1120,17 +1300,19 @@ export async function verifyPass23Token(
   }
   const token = (input.token ?? '').trim();
   const authOrigin = normalizeOrigin(input.authOrigin);
-  const fetchImpl = input.fetchImpl ?? fetch;
+  const fetchImpl = input.fetchImpl ?? defaultFetch;
   const timeoutMs = input.timeoutMs ?? 3000;
   const cacheKey = `${authOrigin}:${secretKey}`;
   const effectiveFailOpen =
     input.failOpen !== undefined ? input.failOpen : (lastKnownVerifyFailOpen.get(cacheKey) ?? false);
 
+  const effectiveExpectedTokenUse = input.expectedTokenUse ?? 'sdk_action';
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetchImpl(`${authOrigin}/api/v1/verify`, {
       method: 'POST',
+      redirect: 'manual',
       headers: {
         Authorization: `Bearer ${secretKey}`,
         'Content-Type': 'application/json',
@@ -1139,12 +1321,14 @@ export async function verifyPass23Token(
         token,
         ...(input.ip ? { ip: input.ip } : {}),
         ...(input.expectedHostname ? { expected_hostname: input.expectedHostname } : {}),
-        ...(input.expectedTokenUse ? { expected_token_use: input.expectedTokenUse } : {}),
+        ...(effectiveExpectedTokenUse ? { expected_token_use: effectiveExpectedTokenUse } : {}),
         ...(input.requiredStrength ? { required_strength: input.requiredStrength } : {}),
         ...(input.requireHardwareKey ? { require_hardware_key: true } : {}),
         ...(input.requiredScopes && input.requiredScopes.length > 0
           ? { required_scopes: input.requiredScopes }
           : {}),
+        ...(input.pathname ? { pathname: input.pathname } : {}),
+        ...(input.method ? { method: input.method } : {}),
       }),
       signal: controller.signal,
     });
@@ -1202,6 +1386,61 @@ const MAX_LOCAL_CONSUMED_JTIS = 4096;
 const PROD_CALLBACK_STATE_COOKIE = '__Host-23pass_cb_state';
 const DEV_CALLBACK_STATE_COOKIE = '23pass_cb_state';
 const CALLBACK_STATE_TTL_SECONDS = 1800;
+const CB_STATE_HASH_RE = /^[A-Za-z0-9_-]{43}$/;
+const ALLOWED_OVERRIDE_HTTP_METHODS = new Set<string>([
+  'GET',
+  'HEAD',
+  'POST',
+  'PUT',
+  'PATCH',
+  'DELETE',
+  'OPTIONS',
+]);
+const METHOD_OVERRIDE_HEADERS = [
+  'X-HTTP-Method-Override',
+  'X-Method-Override',
+  'X-HTTP-Method',
+] as const;
+
+function collectEffectiveHttpMethods(
+  wireMethod: string,
+  headers: Headers,
+  additionalMethods?: readonly string[],
+): string[] {
+  const methods: string[] = [wireMethod.toUpperCase()];
+  const addCandidate = (raw: string | null | undefined) => {
+    if (!raw) return;
+    for (const part of raw.split(',')) {
+      const norm = part.trim().toUpperCase();
+      if (ALLOWED_OVERRIDE_HTTP_METHODS.has(norm) && !methods.includes(norm)) {
+        methods.push(norm);
+      }
+    }
+  };
+  for (const hdr of METHOD_OVERRIDE_HEADERS) {
+    addCandidate(headers.get(hdr));
+  }
+  if (additionalMethods) {
+    for (const extra of additionalMethods) {
+      addCandidate(extra);
+    }
+  }
+  return methods;
+}
+
+async function computeCallbackStateHash(nonce: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(nonce));
+  return toBase64Url(new Uint8Array(digest));
+}
+
+function constantTimeEqualStrings(a: string, b: string): boolean {
+  let diff = a.length ^ b.length;
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
 
 function escapeCallbackHtml(value: string): string {
   return value
@@ -1248,7 +1487,7 @@ function buildSameOriginCallbackRetryResponse(token: string, nextPath: string): 
 }
 
 function buildCallbackStateErrorResponse(params: {
-  code: 'missing_callback_state' | 'invalid_callback_state';
+  code: 'missing_callback_state' | 'invalid_callback_state' | 'callback_state_mismatch';
   error: string;
   nextPath: string;
   expectedHost: string;
@@ -1343,7 +1582,7 @@ async function signCallbackStateCookie(
   return `${payload}.${toBase64Url(new Uint8Array(sig))}`;
 }
 
-function peekUnverifiedJwtLane(token: string): string | null {
+function peekUnverifiedJwtPayload(token: string): Record<string, unknown> | null {
   const parts = token.split('.');
   if (parts.length !== 3 || !parts[1]) return null;
   try {
@@ -1353,8 +1592,10 @@ function peekUnverifiedJwtLane(token: string): string | null {
       typeof Buffer !== 'undefined'
         ? Buffer.from(raw + pad, 'base64').toString('utf8')
         : atob(raw + pad);
-    const parsed = JSON.parse(decoded) as { kyc_lane?: unknown };
-    return typeof parsed.kyc_lane === 'string' ? parsed.kyc_lane : null;
+    const parsed = JSON.parse(decoded) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
   } catch {
     return null;
   }
@@ -1365,14 +1606,14 @@ async function verifyCallbackStateCookie(
   secret: string,
   expectedHost: string,
   nowSec = Math.floor(Date.now() / 1000),
-): Promise<boolean> {
+): Promise<{ ok: true; nonce: string } | { ok: false }> {
   const parts = rawCookieVal.trim().split('.');
-  if (parts.length !== 4 || parts[0] !== 'v1') return false;
+  if (parts.length !== 4 || parts[0] !== 'v1') return { ok: false };
   const [, nonce, expStr, sigB64] = parts;
-  if (!nonce || !expStr || !sigB64 || !/^\d+$/.test(expStr)) return false;
+  if (!nonce || !expStr || !sigB64 || !/^\d+$/.test(expStr)) return { ok: false };
   const exp = Number.parseInt(expStr, 10);
   if (!Number.isFinite(exp) || exp < nowSec || exp > nowSec + CALLBACK_STATE_TTL_SECONDS + 60) {
-    return false;
+    return { ok: false };
   }
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey(
@@ -1391,12 +1632,8 @@ async function verifyCallbackStateCookie(
       ),
     ),
   );
-  if (expectedSig.length !== sigB64.length) return false;
-  let diff = 0;
-  for (let i = 0; i < expectedSig.length; i++) {
-    diff |= expectedSig.charCodeAt(i) ^ sigB64.charCodeAt(i);
-  }
-  return diff === 0;
+  if (!constantTimeEqualStrings(expectedSig, sigB64)) return { ok: false };
+  return { ok: true, nonce };
 }
 
 /**
@@ -1498,7 +1735,7 @@ export class Pass23Guard {
     this.config = config;
     this.authOrigin = normalizeOrigin(config.authOrigin);
     this.cookieSecret = config.cookieSecret || config.secretKey;
-    this.fetchImpl = config.fetchImpl ?? fetch;
+    this.fetchImpl = config.fetchImpl ?? defaultFetch;
     this.syncIntervalMs = config.policySyncIntervalMs ?? POLICY_SYNC_DEFAULT_INTERVAL_MS;
     this.fetchTimeoutMs = config.policyFetchTimeoutMs ?? 2000;
     this.geoLookupTimeoutMs = config.geoLookupTimeoutMs ?? DEFAULT_GEO_LOOKUP_TIMEOUT_MS;
@@ -1608,6 +1845,7 @@ export class Pass23Guard {
         }
         const res = await fetchFn(`${this.authOrigin}/api/v1/policy`, {
           method: 'GET',
+          redirect: 'manual',
           headers,
           signal: controller.signal,
         });
@@ -1676,6 +1914,7 @@ export class Pass23Guard {
         const origin = normalizeOrigin(policy.snapshot.auth_origin || this.authOrigin);
         const res = await fetchFn(`${origin}/api/v1/geo`, {
           method: 'POST',
+          redirect: 'manual',
           headers: {
             Authorization: `Bearer ${geoToken}`,
             'Content-Type': 'application/json',
@@ -1792,6 +2031,7 @@ export class Pass23Guard {
     isAuVpn: boolean;
     geoLookupFailedClosed: boolean;
     edgeGeoLookupErrored: boolean;
+    countryVerified: boolean;
   }> {
     const snap = policy.snapshot;
     let resolvedCountry = geo.country;
@@ -1812,6 +2052,7 @@ export class Pass23Guard {
       geo.clientIpInfo && !geo.clientIpInfo.isPrivate ? geo.clientIpInfo.prefix : null;
 
     let edgeGeoConfirmed = false;
+    let authoritativeEdgeAsn: number | null = null;
     const needsEdgeLookup =
       geoLookupEnabled &&
       !geo.usedDevHeader &&
@@ -1831,8 +2072,11 @@ export class Pass23Guard {
           resolvedGeoConflict = false;
           resolvedAsns.length = 0;
         }
-        if (edgeHit.asn !== null && !resolvedAsns.includes(edgeHit.asn)) {
-          resolvedAsns.push(edgeHit.asn);
+        if (edgeHit.asn !== null) {
+          authoritativeEdgeAsn = edgeHit.asn;
+          if (!resolvedAsns.includes(edgeHit.asn)) {
+            resolvedAsns.push(edgeHit.asn);
+          }
         }
         edgeIsAuVpn = edgeIsAuVpn || edgeHit.isAuVpn;
       } else if (
@@ -1868,13 +2112,24 @@ export class Pass23Guard {
       geoLookupFailedClosed = true;
     }
 
+    // MED-04: Prefer authoritative `/api/v1/geo` ASN over raw header ASNs (preventing spoofed
+    // geo-satellite ASNs from exempting latency checks), while still scanning all observed ASNs
+    // against `policy.auVpnAsns` so known VPN ASNs always fail closed.
     const matchedVpnAsn =
       resolvedAsns.find((candidate) => policy.auVpnAsns.has(candidate)) ?? null;
-    const effectiveAsn = matchedVpnAsn ?? resolvedAsns[0] ?? null;
+    const effectiveAsn = matchedVpnAsn ?? authoritativeEdgeAsn ?? resolvedAsns[0] ?? null;
     const isAuVpn =
       resolvedCountry === 'AU' &&
       snap.block_au_vpns &&
       (edgeIsAuVpn || matchedVpnAsn !== null);
+
+    // P17-HIGH-02: Only treat country signals as verified/authoritative when produced by
+    // native Workers `request.cf`, an explicitly pinned CDN provider, a successful `/api/v1/geo`
+    // lookup, or explicit dev headers. Unverified CDN headers in `auto` mode may never satisfy
+    // `allowed_physical_countries` geofences or seal `session_country`.
+    const countryVerified = Boolean(
+      geo.usedDevHeader || geo.hasNativeCf || isPinnedCdn || edgeGeoConfirmed,
+    );
 
     return {
       resolvedCountry,
@@ -1883,6 +2138,7 @@ export class Pass23Guard {
       isAuVpn,
       geoLookupFailedClosed,
       edgeGeoLookupErrored,
+      countryVerified,
     };
   }
 
@@ -1894,10 +2150,30 @@ export class Pass23Guard {
       resolvedCountry: string;
       resolvedGeoConflict: boolean;
       isAuVpn: boolean;
+      countryVerified: boolean;
     },
     meta?: EvaluationMetricMeta,
   ): Promise<Response> {
     const method = request.method.toUpperCase();
+    // MED-11: Disallow GET (and other non-POST verbs) for callback token redemption to prevent
+    // browser GET Login CSRF / session fixation and token leakage in URL logs/Referer headers.
+    // (Authenticated GET /__23pass/callback with X-23Pass-Probe is already handled before handleCallback.)
+    if (method !== 'POST') {
+      return Response.json(
+        {
+          error: 'Callback token redemption requires POST.',
+          code: 'callback_post_required',
+        },
+        {
+          status: 405,
+          headers: {
+            Allow: 'POST',
+            'Cache-Control': 'no-store',
+          },
+        },
+      );
+    }
+
     let token = url.searchParams.get(CALLBACK_TOKEN_PARAM)?.trim() ?? '';
     let nextPath = sanitizeRelativeNextPath(url.searchParams.get(CALLBACK_NEXT_PARAM));
     let bodyMode: string | undefined;
@@ -1969,13 +2245,14 @@ export class Pass23Guard {
         `${DEV_CALLBACK_STATE_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax`,
       );
     }
+    let expectedCbStateHash: string | null = null;
     if (rawStateCookie !== undefined) {
-      const stateOk = await verifyCallbackStateCookie(
+      const stateCheck = await verifyCallbackStateCookie(
         rawStateCookie,
         this.cookieSecret,
         expectedHost,
       );
-      if (!stateOk) {
+      if (!stateCheck.ok) {
         return buildCallbackStateErrorResponse({
           code: 'invalid_callback_state',
           error: 'Invalid or expired callback state cookie',
@@ -1985,7 +2262,45 @@ export class Pass23Guard {
           extraHeaders: stateClearHeaders,
         });
       }
+      expectedCbStateHash = await computeCallbackStateHash(stateCheck.nonce);
     }
+
+    const checkCbStateBinding = (
+      tokenCbStateHash: string | undefined,
+      _tokenUse: string | undefined,
+      lane: string | undefined,
+    ): Response | null => {
+      if (isBreakGlassSessionLane(lane)) {
+        return null;
+      }
+      const hasTokenCbStateHash =
+        typeof tokenCbStateHash === 'string' && tokenCbStateHash.length > 0;
+      if (!expectedCbStateHash && !hasTokenCbStateHash) {
+        return null;
+      }
+      // MED-01 (Internal Pentest #6) & HIGH-05 (Internal Pentest #8): Unconditionally enforce
+      // bidirectional cryptographic cb_state_hash binding on non-break-glass callbacks:
+      // 1) Whenever expectedCbStateHash is present, the token MUST carry a matching cb_state_hash.
+      // 2) Conversely, whenever the token carries a cb_state_hash, a valid matching callback state
+      //    cookie (expectedCbStateHash) MUST be present — even for JSON/token-mode callbacks,
+      //    same-origin JSON POSTs, or requireCallbackState: false.
+      if (
+        !expectedCbStateHash ||
+        !hasTokenCbStateHash ||
+        !CB_STATE_HASH_RE.test(tokenCbStateHash) ||
+        !constantTimeEqualStrings(expectedCbStateHash, tokenCbStateHash)
+      ) {
+        return buildCallbackStateErrorResponse({
+          code: 'callback_state_mismatch',
+          error: 'Callback state binding mismatch (restart verification from the protected site)',
+          nextPath,
+          expectedHost,
+          isHtmlBrowser: isHtmlBrowserNav,
+          extraHeaders: stateClearHeaders,
+        });
+      }
+      return null;
+    };
 
     const secFetchSite = (request.headers.get('Sec-Fetch-Site') ?? '').trim().toLowerCase();
     const rawOriginHeader = request.headers.get('Origin');
@@ -2034,10 +2349,13 @@ export class Pass23Guard {
           { status: 403, headers: { 'Cache-Control': 'no-store' } },
         );
       }
+      // MED-01 (Internal Pentest #6): Enforce `token_use === 'callback'` on local JWKS
+      // callback verification (matching remote `/api/v1/verify`, Python, and WordPress SDKs)
+      // so `session`, `sdk_action`, or untagged Edge JWTs cannot be replayed to `/__23pass/callback`.
       if (
         (!isInteractiveSessionLane(localCheck.claims.kyc_lane) &&
           !isBreakGlassSessionLane(localCheck.claims.kyc_lane)) ||
-        localCheck.claims.token_use === 'sdk_action'
+        localCheck.claims.token_use !== 'callback'
       ) {
         return Response.json(
           {
@@ -2061,6 +2379,15 @@ export class Pass23Guard {
           isHtmlBrowser: isHtmlBrowserNav,
         });
       }
+      // MED-11: Enforce cryptographic cb_state_hash binding BEFORE consuming JTI replay guard
+      const cbBindErr = checkCbStateBinding(
+        localCheck.claims.cb_state_hash,
+        localCheck.claims.token_use,
+        localCheck.claims.kyc_lane,
+      );
+      if (cbBindErr) {
+        return cbBindErr;
+      }
       if (!(await this.recordAndCheckReplay(localCheck.claims.jti, localCheck.claims.exp))) {
         return Response.json(
           { error: 'This 23Pass handoff token has already been redeemed', code: 'token_replayed' },
@@ -2069,16 +2396,50 @@ export class Pass23Guard {
       }
       claims = localCheck.claims;
     } else {
+      const peekedPayload = isCompactJwtSyntax(token) ? peekUnverifiedJwtPayload(token) : null;
+      const peekedLane =
+        typeof peekedPayload?.kyc_lane === 'string' ? peekedPayload.kyc_lane : undefined;
+      const peekedTokenUse =
+        typeof peekedPayload?.token_use === 'string' ? peekedPayload.token_use : undefined;
+      const peekedCbStateHash =
+        peekedPayload && peekedPayload.cb_state_hash !== undefined
+          ? typeof peekedPayload.cb_state_hash === 'string'
+            ? peekedPayload.cb_state_hash
+            : ''
+          : undefined;
       // Bounce same-origin BEFORE calling remote /api/v1/verify so the one-time JTI is not consumed.
-      if (canAttemptSameOriginRetry && !isBreakGlassSessionLane(peekUnverifiedJwtLane(token) ?? undefined)) {
+      if (canAttemptSameOriginRetry && !isBreakGlassSessionLane(peekedLane)) {
         if (meta) meta.skip = true;
         return buildSameOriginCallbackRetryResponse(token, nextPath);
+      }
+      // LOW-13: Fail closed on missing callback state BEFORE calling remote /api/v1/verify for
+      // compact JWTs so unauthenticated probes never burn a victim's single-use JTI (matching Python/WP).
+      if (
+        missingRequiredStateCookie &&
+        isCompactJwtSyntax(token) &&
+        !isBreakGlassSessionLane(peekedLane)
+      ) {
+        return buildCallbackStateErrorResponse({
+          code: 'missing_callback_state',
+          error: 'Missing required callback state cookie (restart verification from the protected site)',
+          nextPath,
+          expectedHost,
+          isHtmlBrowser: isHtmlBrowserNav,
+        });
+      }
+      // MED-11: Pre-check cb_state_hash on compact JWT BEFORE remote /api/v1/verify so Login CSRF cannot burn JTI
+      if (peekedPayload) {
+        const preBindErr = checkCbStateBinding(peekedCbStateHash, peekedTokenUse, peekedLane);
+        if (preBindErr) {
+          return preBindErr;
+        }
       }
       const remote = await verifyPass23Token({
         token,
         secretKey: this.config.secretKey,
         authOrigin: this.authOrigin,
         expectedHostname: expectedHost,
+        expectedTokenUse: 'callback',
         requiredStrength: 'lite',
         fetchImpl: this.fetchImpl,
       });
@@ -2110,14 +2471,44 @@ export class Pass23Guard {
           { status: 403, headers: { 'Cache-Control': 'no-store' } },
         );
       }
+      const verifiedCbStateHash =
+        typeof remote.cb_state_hash === 'string' && remote.cb_state_hash.length > 0
+          ? remote.cb_state_hash
+          : peekedCbStateHash;
+      const postBindErr = checkCbStateBinding(
+        verifiedCbStateHash,
+        remote.token_use ?? peekedTokenUse,
+        remote.kyc_lane,
+      );
+      if (postBindErr) {
+        return postBindErr;
+      }
+      // INFO-01 (Internal Pentest #7): Enforce strict `token_use === 'callback'` allowlist when present.
+      if (remote.token_use !== undefined && remote.token_use !== 'callback') {
+        return Response.json(
+          {
+            error: 'Only callback handoff tokens can establish a session cookie',
+            code: 'invalid_token_use',
+          },
+          { status: 403, headers: { 'Cache-Control': 'no-store' } },
+        );
+      }
       const isRemoteBreakGlass = isBreakGlassSessionLane(remote.kyc_lane);
       const isRemoteBreakGlassUnverified = remote.kyc_lane === 'break_glass_unverified';
       const nowSec = Math.floor(Date.now() / 1000);
+      const parsedRemoteIat =
+        typeof remote.issued_at === 'string' && remote.issued_at.trim()
+          ? Math.floor(Date.parse(remote.issued_at) / 1000)
+          : NaN;
+      const remoteIat =
+        Number.isFinite(parsedRemoteIat) && parsedRemoteIat > 0
+          ? Math.min(parsedRemoteIat, nowSec)
+          : nowSec;
       claims = {
         iss: expectedIssuer,
         sub: remote.user_id,
         aud: expectedHost,
-        iat: nowSec,
+        iat: remoteIat,
         exp: nowSec + 12 * 3600,
         jti: remote.jti,
         kyc_verified: isRemoteBreakGlassUnverified ? false : true,
@@ -2215,18 +2606,23 @@ export class Pass23Guard {
       typeof claims.iat === 'number' && Number.isFinite(claims.iat) && claims.iat > 0
         ? Math.min(Math.floor(claims.iat), nowSec)
         : nowSec;
-    // MED-19: Preserve Tor sentinel `'T1'` when sealing `session_country` so Tor-minted cookies
-    // remain bound to Tor and cannot silently evade Tor -> clearnet geo-jump detection.
+    // MED-19 & P17-HIGH-02: Preserve Tor sentinel `'T1'` when sealing `session_country`, but
+    // ONLY seal `session_country` from a verified geo source (`countryVerified === true`) so
+    // spoofed non-AU CDN headers in `auto` mode can never poison `session_country`.
     const verifiedSessionCountry =
+      callbackGeo.countryVerified &&
       !callbackGeo.resolvedGeoConflict &&
       callbackGeo.resolvedCountry !== 'XX' &&
       /^(?:[A-Z]{2}|T1)$/.test(callbackGeo.resolvedCountry)
         ? callbackGeo.resolvedCountry
         : undefined;
+    const sessionExp = isBreakGlass
+      ? Math.min(nowSec + maxAgeSeconds, sessionIat + 86_400)
+      : nowSec + maxAgeSeconds;
     const sessionClaims: Pass23EdgeJwtClaims = {
       ...claims,
       iat: sessionIat,
-      exp: nowSec + maxAgeSeconds,
+      exp: sessionExp,
       ...(verifiedSessionCountry ? { session_country: verifiedSessionCountry } : {}),
       ...(verifiedSessionCountry === 'AU' && callbackGeo.isAuVpn ? { session_au_vpn: true } : {}),
       token_use: 'session',
@@ -2234,6 +2630,10 @@ export class Pass23Guard {
 
     const sealed = await sealEdgeSessionToken(sessionClaims, this.cookieSecret);
     if (wantsJsonTokenCallbackResponse(request.headers, bodyMode)) {
+      const jsonCbHeaders = new Headers({ 'Cache-Control': 'no-store' });
+      for (const clr of stateClearHeaders) {
+        jsonCbHeaders.append('Set-Cookie', clr);
+      }
       return Response.json(
         {
           ok: true,
@@ -2252,7 +2652,7 @@ export class Pass23Guard {
         },
         {
           status: 200,
-          headers: { 'Cache-Control': 'no-store' },
+          headers: jsonCbHeaders,
         },
       );
     }
@@ -2292,7 +2692,8 @@ export class Pass23Guard {
       clearTimeout(this.metricsFlushTimer);
       this.metricsFlushTimer = null;
     }
-    if (this.inflightMetricsFlush) {
+    const inWorkers = isCloudflareWorkersRuntime();
+    if (!inWorkers && this.inflightMetricsFlush) {
       return this.inflightMetricsFlush;
     }
     if (this.metricsRoutes.size === 0 && this.metricsGeos.size === 0) {
@@ -2308,12 +2709,12 @@ export class Pass23Guard {
 
     const targetOrigin = normalizeOrigin(this.compiled?.snapshot.auth_origin || this.authOrigin);
     const body = JSON.stringify({
-      source: isCloudflareWorkersRuntime() ? 'node-sdk-cf-worker' : 'node-sdk',
+      source: inWorkers ? 'node-sdk-cf-worker' : 'node-sdk',
       routes: routesBatch,
       geos: geosBatch,
     });
 
-    this.inflightMetricsFlush = (async () => {
+    const runFlush = async (): Promise<void> => {
       let timer: ReturnType<typeof setTimeout> | null = null;
       try {
         const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -2323,8 +2724,10 @@ export class Pass23Guard {
             (timer as NodeJS.Timeout).unref();
           }
         }
-        const res = await this.fetchImpl(`${targetOrigin}/api/v1/metrics`, {
+        const fetchFn = this.fetchImpl;
+        const res = await fetchFn(`${targetOrigin}/api/v1/metrics`, {
           method: 'POST',
+          redirect: 'manual',
           headers: {
             Authorization: `Bearer ${this.config.secretKey}`,
             'Content-Type': 'application/json',
@@ -2338,10 +2741,17 @@ export class Pass23Guard {
         // Strictly fail-silent: telemetry transport failures must never affect application traffic.
       } finally {
         if (timer) clearTimeout(timer);
-        this.inflightMetricsFlush = null;
+        if (!inWorkers) {
+          this.inflightMetricsFlush = null;
+        }
       }
-    })();
+    };
 
+    if (inWorkers) {
+      return runFlush();
+    }
+
+    this.inflightMetricsFlush = runFlush();
     return this.inflightMetricsFlush;
   }
 
@@ -2606,6 +3016,8 @@ export class Pass23Guard {
       trustedGeoProvider,
       options?.peerIp,
       this.config.trustForwardedHeadersWithoutPeerIp === true,
+      this.config.trust23PassWorkerHeaders === true,
+      this.config.trustedProxyHops ?? 1,
     );
     const trustForwardedHost = options?.trustForwardedHost ?? this.config.trustForwardedHost ?? false;
     const url = resolveEffectiveRequestUrl(
@@ -2620,7 +3032,9 @@ export class Pass23Guard {
 
     // 0. Authenticated 23Pass integration probe (`GET /__23pass/callback` + signed `X-23Pass-Probe`).
     // Unauthenticated or invalid probes silently fall through with zero public fingerprinting.
-    if (method === 'GET' && canonicalPath === CALLBACK_PATH) {
+    // HIGH-02: Refuse suspicious raw path syntax (traversal, encoded separators, matrix params) so
+    // paths like `/admin/../__23pass/callback` never enter the probe/callback fast-path.
+    if (method === 'GET' && !rawPathHasSuspiciousSyntax && canonicalPath === CALLBACK_PATH) {
       const probeRes = await this.handleSignedProbe(request, policy);
       if (probeRes) {
         meta.skip = true;
@@ -2672,7 +3086,7 @@ export class Pass23Guard {
     }
 
     // 1. Dedicated callback handoff (`/__23pass/callback`)
-    if (canonicalPath === CALLBACK_PATH) {
+    if (!rawPathHasSuspiciousSyntax && canonicalPath === CALLBACK_PATH) {
       const callbackGeo = await this.resolveEffectiveGeo(
         geo,
         policy,
@@ -2695,19 +3109,33 @@ export class Pass23Guard {
     if (snap.route_strategy === 'protect_listed') {
       const protectedMatchPaths = buildProtectedRouteMatchPaths(rawPathname, canonicalPath);
       if (url.pathname !== rawPathname) {
-        for (const extraPath of buildProtectedRouteMatchPaths(url.pathname, canonicalPath)) {
+        for (const extraPath of buildProtectedRouteMatchPaths(url.pathname)) {
           if (!protectedMatchPaths.includes(extraPath)) {
             protectedMatchPaths.push(extraPath);
           }
         }
       }
+      // MED-07 (Internal Pentest #6): Inspect `?_method=` query override parameters additively
+      // alongside HTTP override headers (parity with @23pass/authd and WordPress SDK).
+      const queryOverrideMethods = url.searchParams.getAll('_method');
+      const combinedAdditionalMethods =
+        queryOverrideMethods.length > 0
+          ? [...(options?.additionalMethods ?? []), ...queryOverrideMethods]
+          : options?.additionalMethods;
+      const effectiveMethods = collectEffectiveHttpMethods(
+        method,
+        request.headers,
+        combinedAdditionalMethods,
+      );
       const matchedRules: ProtectedRouteRule[] = [];
       const seenRules = new Set<ProtectedRouteRule>();
       for (const candidatePath of protectedMatchPaths) {
-        for (const rule of policy.routeMatcher.matchAll(candidatePath, method)) {
-          if (!seenRules.has(rule)) {
-            seenRules.add(rule);
-            matchedRules.push(rule);
+        for (const effMethod of effectiveMethods) {
+          for (const rule of policy.routeMatcher.matchAll(candidatePath, effMethod)) {
+            if (!seenRules.has(rule)) {
+              seenRules.add(rule);
+              matchedRules.push(rule);
+            }
           }
         }
       }
@@ -2726,7 +3154,12 @@ export class Pass23Guard {
       matchedRule =
         matchedRules.length === 1
           ? matchedRules[0]!
-          : mergeProtectedRouteRules(matchedRules, snap);
+          : mergeProtectedRouteRules(matchedRules, {
+              ...snap,
+              allow_biometric: Boolean(snap.allow_biometric),
+              biometric_only: Boolean(snap.biometric_only),
+              require_medicare: Boolean(snap.require_medicare),
+            });
     }
     const routeLabel = matchedRule?.pattern ?? '/*';
     meta.routePattern = routeLabel;
@@ -2766,28 +3199,68 @@ export class Pass23Guard {
     );
     const baseRequiredStrength: KycStrength =
       ageRequireId && rawRequiredStrength === 'lite' ? 'standard' : rawRequiredStrength;
-    const { requiredScopes, requiredMinAge } = resolveEffectiveEdgeRequiredScopes(
-      snap.min_age,
-      matchedRule,
-      ageRequireId,
-      baseRequiredStrength,
-    );
-    const requiresIdForScopes = requiredScopes.some(
-      (s) =>
-        parseEdgeAgeScope(s) !== null || s.startsWith('au_state:') || s === 'bank:name_matched',
-    );
-    const requiredStrength: KycStrength =
-      requiresIdForScopes && baseRequiredStrength === 'lite' ? 'standard' : baseRequiredStrength;
-    const requiredHardwareKey: boolean =
-      matchedRule?.require_hardware_key !== undefined
-        ? Boolean(matchedRule.require_hardware_key)
-        : Boolean(snap.require_hardware_key);
-    // HIGH-09: Honor explicit empty arrays `[]` from disjoint overlapping rules as fail-closed deny-all.
-    const effectiveAllowedCountries: string[] = Array.isArray(matchedRule?.allowed_countries)
+    // HIGH-09 / HIGH-06: Honor explicit empty arrays `[]` from disjoint/conflicting overlapping
+    // rules as fail-closed deny-all and normalize single-rule biometric & country invariants.
+    const rawAllowedCountries: string[] = Array.isArray(matchedRule?.allowed_countries)
       ? matchedRule.allowed_countries
       : Array.isArray(snap.allowed_countries)
         ? snap.allowed_countries
         : ['AU'];
+    const rawAllowBiometric: boolean =
+      matchedRule?.allow_biometric !== undefined
+        ? Boolean(matchedRule.allow_biometric)
+        : Boolean(snap.allow_biometric);
+    const rawBiometricOnly: boolean =
+      matchedRule?.biometric_only !== undefined
+        ? Boolean(matchedRule.biometric_only)
+        : Boolean(snap.biometric_only);
+    const resolvedBioPolicy = resolveSdkBiometricAndCountryPolicy({
+      minIdentityStrength: baseRequiredStrength,
+      allowBiometric: rawAllowBiometric,
+      biometricOnly: rawBiometricOnly,
+      allowedCountries: rawAllowedCountries,
+    });
+    const effectiveAllowBiometric: boolean = resolvedBioPolicy.allowBiometric;
+    const effectiveBiometricOnly: boolean = resolvedBioPolicy.biometricOnly;
+    const effectiveAllowedCountries: string[] = resolvedBioPolicy.allowedCountries;
+
+    const { requiredScopes, requiredMinAge } = resolveEffectiveEdgeRequiredScopes(
+      snap.min_age,
+      matchedRule,
+      ageRequireId,
+      resolvedBioPolicy.minIdentityStrength,
+    );
+    const requiresIdForScopes = requiredScopes.some(
+      (s) =>
+        parseEdgeAgeScope(s) !== null ||
+        s.startsWith('au_state:') ||
+        s === 'bank:name_matched' ||
+        s === 'au_medicare',
+    );
+    let effectiveRequiredStrength: KycStrength =
+      requiresIdForScopes && resolvedBioPolicy.minIdentityStrength === 'lite'
+        ? 'standard'
+        : resolvedBioPolicy.minIdentityStrength;
+    // HIGH-05 (Internal Pentest #9): Enforce supplementary Australian Medicare Card verification
+    // (`au_medicare`) whenever `require_medicare` is active and ID verification or biometric is enabled.
+    const effectiveRequireMedicare: boolean =
+      matchedRule?.require_medicare !== undefined
+        ? Boolean(matchedRule.require_medicare)
+        : Boolean(snap.require_medicare);
+    const medicareEligible =
+      effectiveRequiredStrength !== 'lite' || effectiveAllowBiometric || effectiveBiometricOnly;
+    if (effectiveRequireMedicare && medicareEligible) {
+      if (!requiredScopes.includes('au_medicare')) {
+        requiredScopes.push('au_medicare');
+      }
+      if (effectiveRequiredStrength === 'lite') {
+        effectiveRequiredStrength = 'standard';
+      }
+    }
+    const requiredHardwareKey: boolean =
+      matchedRule?.require_hardware_key !== undefined
+        ? Boolean(matchedRule.require_hardware_key)
+        : Boolean(snap.require_hardware_key);
     const effectiveAllowedPhysicalCountries: string[] = Array.isArray(
       matchedRule?.allowed_physical_countries,
     )
@@ -2795,23 +3268,76 @@ export class Pass23Guard {
       : Array.isArray(snap.allowed_physical_countries)
         ? snap.allowed_physical_countries
         : ['*'];
+    const hasRouteIpRangeOverride = Array.isArray(matchedRule?.allowed_ip_ranges);
+    const effectiveAllowedIpRanges: string[] = hasRouteIpRangeOverride
+      ? matchedRule!.allowed_ip_ranges!
+      : Array.isArray(snap.allowed_ip_ranges)
+        ? snap.allowed_ip_ranges
+        : ['*'];
     const effectiveEmailPolicyHash: string | null =
       matchedRule?.email_policy_hash !== undefined
         ? (matchedRule.email_policy_hash ?? null)
         : (snap.email_policy_hash ?? null);
-    const effectiveBiometricOnly: boolean =
-      matchedRule?.biometric_only !== undefined
-        ? Boolean(matchedRule.biometric_only)
-        : Boolean(snap.biometric_only);
-    const effectiveRequiredStrength: KycStrength =
-      effectiveBiometricOnly && requiredStrength === 'lite' ? 'standard' : requiredStrength;
+
+    const physicalCountryRestricted = !effectiveAllowedPhysicalCountries.includes('*');
+    const ipRangeRestricted = !effectiveAllowedIpRanges.includes('*');
+
+    // 3a. Restrictive IP / CIDR range enforcement (site default or per-route override).
+    // Fails closed when client IP is missing/unparseable or when overlapping rules intersect to [].
+    if (ipRangeRestricted) {
+      const ipMatcher = hasRouteIpRangeOverride
+        ? compileIpAllowlist(effectiveAllowedIpRanges)
+        : policy.allowedIpRanges;
+      const ipRangeAllowed = Boolean(
+        geo.clientIp && ipMatcher && !ipMatcher.isEmpty && ipMatcher.matches(geo.clientIp),
+      );
+      if (!ipRangeAllowed) {
+        meta.reason = 'foreign';
+        if (snap.mode === 'monitor') {
+          return {
+            action: 'allow',
+            context: {
+              verified: false,
+              decision: 'monitor_would_gate',
+              country: geo.country,
+              asn: geo.asn,
+              route: routeLabel,
+              ...(effectiveFailOpen ? { failOpenState: 'standby' as const } : {}),
+            },
+          };
+        }
+        return {
+          action: 'respond',
+          response: new Response(
+            JSON.stringify({
+              error: 'ip_range_not_allowed',
+              message: `Your current IP address is not within an allowed network range for this ${matchedRule ? 'route' : 'site'}.`,
+            }),
+            {
+              status: 403,
+              headers: {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Cache-Control': 'no-store',
+                'X-23Pass-Block-Reason': 'ip_range_not_allowed',
+              },
+            },
+          ),
+        };
+      }
+    }
 
     // 3b. Verified crawlers/bots allowlist (Cloudflare `request.cf.verifiedBotCategory`)
-    // Only applies on `foreign_only` routes without age/identity scope requirements.
+    // Only applies on `foreign_only` routes without age/identity scope, Email Filter, physical geofence,
+    // IP range restriction, biometric-only, or non-AU-only / fail-closed `allowed_countries` requirements (MED-09).
     if (
       snap.allow_verified_bots &&
       effectiveGatePolicy === 'foreign_only' &&
       requiredScopes.length === 0 &&
+      !effectiveEmailPolicyHash &&
+      !physicalCountryRestricted &&
+      !ipRangeRestricted &&
+      !effectiveBiometricOnly &&
+      (effectiveAllowedCountries.includes('*') || effectiveAllowedCountries.includes('AU')) &&
       geo.verifiedBotCategory &&
       policy.allowedBotCategories.has(geo.verifiedBotCategory.toLowerCase())
     ) {
@@ -2842,6 +3368,7 @@ export class Pass23Guard {
       isAuVpn,
       geoLookupFailedClosed,
       edgeGeoLookupErrored,
+      countryVerified,
     } = await this.resolveEffectiveGeo(
         geo,
         policy,
@@ -2852,12 +3379,13 @@ export class Pass23Guard {
     meta.country = resolvedCountry;
 
     // 3d. Physical Country (IP Geo) allowlist enforcement (independent of ID/document country).
-    // Default `['*']` allows all physical locations; when restricted (e.g. `['AU']`), block
-    // disallowed or unverified physical locations in enforce mode (observe in monitor mode).
-    const physicalCountryRestricted = !effectiveAllowedPhysicalCountries.includes('*');
+    // Default `['*']` allows all physical locations; when restricted (e.g. `['AU']` or `['AU','NZ']`),
+    // require a verified geo source (`countryVerified === true`, P17-HIGH-02) so spoofed non-AU
+    // CDN headers in `auto` mode can never bypass geofencing.
     const physicalCountryAllowed =
       !physicalCountryRestricted ||
-      (!resolvedGeoConflict &&
+      (countryVerified &&
+        !resolvedGeoConflict &&
         /^[A-Z]{2}$/.test(resolvedCountry) &&
         resolvedCountry !== 'XX' &&
         effectiveAllowedPhysicalCountries.includes(resolvedCountry));
@@ -2898,6 +3426,25 @@ export class Pass23Guard {
       };
     }
 
+    const latencyCheck = evaluateEdgeLatencyAnomaly({
+      country: resolvedCountry,
+      asn: effectiveAsn,
+      edgeTcpRttMs: geo.edgeTcpRttMs,
+      edgeColo: geo.edgeColo,
+    });
+    const edgeLatencyCtxFields = {
+      ...(geo.edgeTcpRttMs !== null ? { edgeTcpRttMs: geo.edgeTcpRttMs } : {}),
+      ...(geo.edgeColo !== null ? { edgeColo: geo.edgeColo } : {}),
+      ...(geo.edgeTcpRttMs !== null || geo.edgeColo !== null
+        ? {
+            latencyAnomaly: latencyCheck.latencyAnomaly,
+            ...(latencyCheck.suspectedStealthVpn ? { suspectedStealthVpn: true } : {}),
+          }
+        : {}),
+    };
+    const stealthVpnFastpathDemote =
+      resolvedCountry === 'AU' && snap.block_au_vpns && latencyCheck.suspectedStealthVpn;
+
     // 4. Local <0.1 ms session check: Header token (`X-23Pass-Token` / `Authorization: Bearer`)
     //    or `v2pqc.` AES-256-GCM cookie (both with instant geo-jump & AU-VPN revocation!)
     const expectedIssuer = normalizeOrigin(snap.auth_origin || this.authOrigin);
@@ -2911,7 +3458,8 @@ export class Pass23Guard {
       if (
         (!isInteractiveSessionLane(claims.kyc_lane) && !isBreakGlass) ||
         claims.token_use === 'sdk_action' ||
-        claims.token_use === 'callback'
+        claims.token_use === 'callback' ||
+        (decision === 'verified_token' && claims.token_use !== 'session')
       ) {
         return null;
       }
@@ -3016,9 +3564,16 @@ export class Pass23Guard {
       const countrySatisfied =
         effectiveAllowedCountries.includes('*') || effectiveAllowedCountries.includes(claimCountry);
       const emailPolicySatisfied =
-        !effectiveEmailPolicyHash || claims.email_policy_hash === effectiveEmailPolicyHash;
+        !effectiveEmailPolicyHash ||
+        (effectiveEmailPolicyHash !== CONFLICTING_EMAIL_POLICY_HASH_SENTINEL &&
+          claims.email_policy_hash === effectiveEmailPolicyHash);
+      // HIGH-06 (Internal Pentest #9): Enforce biometric_only & allow_biometric: false against session lane.
+      const laneAllowed =
+        (effectiveAllowBiometric || claims.kyc_lane !== 'default_id_biometric') &&
+        (!effectiveBiometricOnly || claims.kyc_lane === 'default_id_biometric');
       if (
         satisfiesIdentityStrength(claimStrength, effectiveRequiredStrength) &&
+        laneAllowed &&
         (!requiredHardwareKey || claimHardwareKeyVerified) &&
         countrySatisfied &&
         emailPolicySatisfied &&
@@ -3037,6 +3592,7 @@ export class Pass23Guard {
             ...(claimHardwareKeyVerified ? { hardwareKeyVerified: true } : {}),
             ...(claimScopes.length > 0 ? { scopes: claimScopes } : {}),
             userId: claims.sub,
+            ...edgeLatencyCtxFields,
             ...(effectiveFailOpen ? { failOpenState: 'standby' as const } : {}),
           },
         };
@@ -3058,6 +3614,7 @@ export class Pass23Guard {
         const jwtCheck = await verifyEdgeJwt(headerToken.token, policy.jwkResolver, {
           expectedIssuer,
           expectedAudience: snap.hostname,
+          expectedTokenUse: 'session',
           requirePqc,
         });
         if (jwtCheck.valid) {
@@ -3090,15 +3647,22 @@ export class Pass23Guard {
       }
     }
 
-    // 5. Domestic Australian fast-path (`foreign_only` + clean AU residential IP + zero required_scopes + no active Email Filter)
-    // Routes requiring age checks (e.g. `age:16+` / `age:18+`), state scopes, or an Email Filter never skip verification.
+    // 5. Domestic Australian fast-path (`foreign_only` + clean AU residential IP + zero required_scopes +
+    //    no active Email Filter + not biometric_only + AU accepted in allowed_countries).
+    // Routes requiring age checks (e.g. `age:16+` / `age:18+`), state scopes, Email Filter,
+    // biometric-only verification, or non-AU allowed_countries never skip verification (MED-05).
+    // Stealth VPN / residential proxy physics anomalies (non-AU edge PoP or high edge TCP RTT for AU)
+    // safely step up from silent fast-path to interactive verification without revoking already-verified sessions.
     if (
       effectiveGatePolicy === 'foreign_only' &&
       requiredScopes.length === 0 &&
       !effectiveEmailPolicyHash &&
+      !effectiveBiometricOnly &&
+      (effectiveAllowedCountries.includes('*') || effectiveAllowedCountries.includes('AU')) &&
       !resolvedGeoConflict &&
       resolvedCountry === 'AU' &&
-      !isAuVpn
+      !isAuVpn &&
+      !stealthVpnFastpathDemote
     ) {
       return {
         action: 'allow',
@@ -3108,6 +3672,7 @@ export class Pass23Guard {
           country: 'AU',
           asn: effectiveAsn,
           route: routeLabel,
+          ...edgeLatencyCtxFields,
           ...(effectiveFailOpen ? { failOpenState: 'standby' as const } : {}),
         },
         ...(revokedCookieClearHeaders.length > 0
@@ -3123,7 +3688,7 @@ export class Pass23Guard {
         ? 'insufficient_strength'
         : effectiveGatePolicy === 'all_traffic'
           ? 'all_traffic'
-          : isAuVpn
+          : isAuVpn || stealthVpnFastpathDemote
             ? 'au_vpn'
             : geoLookupFailedClosed
               ? 'asn_unavailable'
@@ -3140,6 +3705,7 @@ export class Pass23Guard {
           country: resolvedCountry,
           asn: effectiveAsn,
           route: routeLabel,
+          ...edgeLatencyCtxFields,
           ...(effectiveFailOpen ? { failOpenState: 'standby' as const } : {}),
         },
         ...(revokedCookieClearHeaders.length > 0
@@ -3166,7 +3732,7 @@ export class Pass23Guard {
         ? 'scope_required'
         : effectiveGatePolicy === 'all_traffic'
           ? 'all_traffic'
-          : isAuVpn
+          : isAuVpn || stealthVpnFastpathDemote
             ? 'au_vpn'
             : geoLookupFailedClosed
               ? 'geo_unverified'
@@ -3180,17 +3746,26 @@ export class Pass23Guard {
       (unauthAction === 'auto' && isBrowserNavigationRequest(request.headers, method));
 
     if (shouldRedirect) {
+      // Bind browser `/verify` redirect to a short-lived HMAC-signed HttpOnly state cookie AND
+      // include SHA-256(nonce) as `cb_state_hash` in the `/verify` query string (MED-11).
+      // Use SameSite=None; Secure on HTTPS so cross-site POST form handoffs from auth.23pass.com
+      // carry the state cookie consistently across Chrome, Firefox, and Safari.
+      const cbStateValue = await signCallbackStateCookie(this.cookieSecret, snap.hostname);
+      const cbStateNonce = cbStateValue.split('.')[1]!;
+      const cbStateHash = await computeCallbackStateHash(cbStateNonce);
+      const redirectVerifyParams = new URLSearchParams(verifyParams);
+      redirectVerifyParams.set('cb_state_hash', cbStateHash);
+      const redirectVerifyUrl = `${normalizeOrigin(snap.auth_origin || this.authOrigin)}/verify?${redirectVerifyParams.toString()}`;
+
       const headers = new Headers({
-        Location: verifyUrl,
+        Location: redirectVerifyUrl,
         'Cache-Control': 'no-store',
+        'X-Frame-Options': 'DENY',
+        'Content-Security-Policy': "frame-ancestors 'none'",
       });
       for (const clearCookie of revokedCookieClearHeaders) {
         headers.append('Set-Cookie', clearCookie);
       }
-      // Bind browser `/verify` redirect to a short-lived HMAC-signed HttpOnly state cookie.
-      // Use SameSite=None; Secure on HTTPS so cross-site POST form handoffs from auth.23pass.com
-      // carry the state cookie consistently across Chrome, Firefox, and Safari.
-      const cbStateValue = await signCallbackStateCookie(this.cookieSecret, snap.hostname);
       const stateCookieName = allowDevSessionCookie
         ? DEV_CALLBACK_STATE_COOKIE
         : PROD_CALLBACK_STATE_COOKIE;
@@ -3277,14 +3852,20 @@ function getOrCreateCachedGuard(
     config.allowDevHeaders ?? false,
     config.trustForwardedHost ?? false,
     String(config.trustForwardedHeadersWithoutPeerIp ?? ''),
+    config.trustedProxyHops ?? 1,
     String(config.requireCallbackState ?? ''),
     config.trustedGeoProvider ?? 'auto',
+    config.trust23PassWorkerHeaders ?? false,
     config.geoLookup ?? true,
     config.failClosedOnGeoLookupError ?? false,
     config.geoLookupTimeoutMs ?? null,
     config.geoCacheTtlMs ?? null,
     config.geoCacheMaxEntries ?? null,
     config.requirePqc ?? null,
+    config.reportMetrics ?? true,
+    config.metricsFlushIntervalMs ?? null,
+    config.metricsFlushThreshold ?? null,
+    config.metricsFetchTimeoutMs ?? null,
     config.fallbackPolicy?.hostname ?? '',
   ]);
   const existing = cache.get(key);
@@ -3395,11 +3976,15 @@ export interface Pass23ExpressRequestLike {
   ip?: string;
   socket?: { remoteAddress?: string };
   connection?: { remoteAddress?: string };
+  on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+  removeListener?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+  destroy?: () => unknown;
   pass23?: Pass23RequestContext;
 }
 
 export interface Pass23ExpressResponseLike {
   statusCode: number;
+  getHeader?(name: string): number | string | string[] | undefined;
   setHeader(name: string, value: string | string[]): void;
   end(body?: string): void;
 }
@@ -3439,7 +4024,7 @@ export function createCloudflareWorkerHandler<Env = Record<string, unknown>>(
   options: CloudflareWorkerHandlerOptions<Env>,
 ): CloudflareWorkerHandler<Env> {
   const guardCache = new Map<string, CachedGuardEntry>();
-  const upstreamFetch = options.fetchImpl ?? fetch;
+  const upstreamFetch = options.fetchImpl ?? defaultFetch;
 
   return {
     async fetch(
@@ -3459,13 +4044,8 @@ export function createCloudflareWorkerHandler<Env = Record<string, unknown>>(
         return result.response;
       }
 
-      if (options.onAllow) {
-        const res = await options.onAllow(request, env, ctx, result.context);
-        return appendClearCookiesToResponse(res, result.clearCookies);
-      }
-
-      // HIGH-23: Unconditionally strip ALL incoming X-23Pass-* headers before forwarding upstream
-      // so client-spoofed context headers can never reach origin servers.
+      // HIGH-23 / MED-19: Unconditionally strip ALL incoming X-23Pass-* headers before calling
+      // onAllow or forwarding upstream so client-spoofed context headers can never reach origins.
       const headers = new Headers(request.headers);
       const toStrip: string[] = [];
       headers.forEach((_val, key) => {
@@ -3477,6 +4057,23 @@ export function createCloudflareWorkerHandler<Env = Record<string, unknown>>(
         headers.delete(key);
       }
 
+      if (options.onAllow) {
+        const sanitizedReq = new Request(request, { headers }) as CloudflareIncomingRequest;
+        if (request.cf !== undefined && sanitizedReq.cf === undefined) {
+          try {
+            Object.defineProperty(sanitizedReq, 'cf', {
+              value: request.cf,
+              enumerable: true,
+              configurable: true,
+            });
+          } catch {
+            // Best-effort preservation of Cloudflare request.cf metadata on cloned Request
+          }
+        }
+        const res = await options.onAllow(sanitizedReq, env, ctx, result.context);
+        return appendClearCookiesToResponse(res, result.clearCookies);
+      }
+
       if (options.forwardContextHeaders) {
         headers.set(PASS23_HEADERS.VERIFIED, result.context.verified ? '1' : '0');
         headers.set(PASS23_HEADERS.DECISION, result.context.decision);
@@ -3485,12 +4082,21 @@ export function createCloudflareWorkerHandler<Env = Record<string, unknown>>(
         if (result.context.userId) headers.set(PASS23_HEADERS.USER_ID, result.context.userId);
         if (result.context.lane) headers.set(PASS23_HEADERS.LANE, result.context.lane);
         if (result.context.strength) headers.set(PASS23_HEADERS.STRENGTH, result.context.strength);
-        if (result.context.hardwareKeyVerified) headers.set(PASS23_HEADERS.HARDWARE_KEY, 'true');
+        if (result.context.hardwareKeyVerified) headers.set(PASS23_HEADERS.HARDWARE_KEY, '1');
         if (result.context.breakGlassCode) {
           headers.set(PASS23_HEADERS.BREAK_GLASS_CODE, result.context.breakGlassCode);
         }
         if (result.context.decision === 'monitor_would_gate') {
           headers.set(PASS23_HEADERS.MONITOR_WOULD_GATE, '1');
+        }
+        if (typeof result.context.edgeTcpRttMs === 'number') {
+          headers.set(PASS23_HEADERS.EDGE_RTT, String(result.context.edgeTcpRttMs));
+        }
+        if (result.context.edgeColo) {
+          headers.set(PASS23_HEADERS.EDGE_COLO, result.context.edgeColo);
+        }
+        if (result.context.latencyAnomaly) {
+          headers.set(PASS23_HEADERS.LATENCY_ANOMALY, result.context.latencyAnomaly);
         }
         if (result.context.failOpenState) {
           headers.set(PASS23_HEADERS.FAIL_OPEN, result.context.failOpenState);
@@ -3569,6 +4175,37 @@ export function createNextMiddleware(config: Pass23MiddlewareConfig): Pass23Next
 }
 
 /**
+ * Extracts unnormalized raw request target (path+query without fragment) and raw pathname
+ * from Node `IncomingMessage.url` / Express `req.originalUrl` purely via string slicing
+ * (NO `new URL()`, preserving `..`, `\`, matrix params, and percent-encoding for MED-08/HIGH-13).
+ * Strips leading RFC 9112 absolute-form `http(s)://authority` prefixes (case-insensitive).
+ */
+function extractRawRequestTarget(rawUrl: string): {
+  rawPathAndQuery: string;
+  rawPathname: string;
+} {
+  let target = rawUrl;
+  const schemeMatch = /^https?:\/\//i.exec(target);
+  if (schemeMatch) {
+    const afterScheme = target.slice(schemeMatch[0].length);
+    const delimIdx = afterScheme.search(/[\\/?#]/);
+    if (delimIdx === -1) {
+      target = '/';
+    } else {
+      const rest = afterScheme.slice(delimIdx);
+      target = rest.startsWith('/') ? rest : `/${rest}`;
+    }
+  } else if (!target.startsWith('/')) {
+    target = `/${target}`;
+  }
+  const hashIdx = target.indexOf('#');
+  const rawPathAndQuery = (hashIdx >= 0 ? target.slice(0, hashIdx) : target) || '/';
+  const queryIdx = rawPathAndQuery.indexOf('?');
+  const rawPathname = (queryIdx >= 0 ? rawPathAndQuery.slice(0, queryIdx) : rawPathAndQuery) || '/';
+  return { rawPathAndQuery, rawPathname };
+}
+
+/**
  * Drop-in Hono middleware adapter (`app.use('*', createHonoMiddleware({ ... }))`).
  * Works on Cloudflare Workers (pass a `(c) => ({ siteKey: c.env.PASS23_SITE_KEY, ... })` factory
  * and `c.executionCtx.waitUntil` is wired automatically), Node.js, Bun, and Deno.
@@ -3609,11 +4246,12 @@ export function createHonoMiddleware<Env = unknown>(
       typeof envIncoming?.socket?.remoteAddress === 'string'
         ? envIncoming.socket.remoteAddress
         : undefined;
-    // HIGH-07: Extract raw unnormalized pathname from Node `IncomingMessage.url` before
-    // WHATWG `new Request()` normalization collapses dot-segments / percent-encoded traversal.
+    // HIGH-07 / HIGH-13: Extract raw unnormalized pathname from Node `IncomingMessage.url`
+    // (stripping RFC 9112 absolute-form `http(s)://authority` and `?`/`#` without `new URL()`)
+    // before WHATWG `new Request()` normalization collapses dot-segments / percent-encoded traversal.
     const rawPathname =
       typeof envIncoming?.url === 'string' && envIncoming.url.length > 0
-        ? envIncoming.url.split(/[?#]/, 1)[0] || '/'
+        ? extractRawRequestTarget(envIncoming.url).rawPathname
         : undefined;
     const result = await guard.evaluateRequest(c.req.raw, { waitUntil, peerIp, rawPathname });
     if (result.action === 'respond') {
@@ -3653,68 +4291,158 @@ export function createExpressMiddleware(config: Pass23MiddlewareConfig): Pass23E
       const rawProto = (req.protocol ?? 'https').trim().toLowerCase();
       const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
       const reqPath = req.originalUrl || req.url || '/';
+      const { rawPathAndQuery, rawPathname: pathnameOnly } = extractRawRequestTarget(reqPath);
       const headers = new Headers();
       for (const [k, v] of Object.entries(req.headers)) {
         if (typeof v === 'string') headers.set(k, v);
         else if (Array.isArray(v) && v.length > 0) headers.set(k, v.join(', '));
       }
       const method = (req.method ?? 'GET').toUpperCase();
-      const pathnameOnly = reqPath.split('?')[0] || '/';
       let body: string | undefined;
-      // Only serialize req.body on the dedicated /__23pass/callback endpoint (never on normal app POSTs!)
+      // Only serialize/read request body on the dedicated /__23pass/callback endpoint (never on normal app POSTs
+      // or suspicious raw traversal paths — P17-LOW-12).
       if (
         method === 'POST' &&
-        canonicalizePathname(pathnameOnly) === CALLBACK_PATH &&
-        req.body &&
-        typeof req.body === 'object' &&
-        !(req.body instanceof Uint8Array)
+        !hasSuspiciousRawPathSyntax(pathnameOnly) &&
+        canonicalizePathname(pathnameOnly) === CALLBACK_PATH
       ) {
-        const incomingContentType = (headers.get('content-type') ?? '').toLowerCase();
-        if (incomingContentType.includes('application/json')) {
-          const serialized = JSON.stringify(req.body);
-          if (new TextEncoder().encode(serialized).byteLength > MAX_CALLBACK_BODY_BYTES) {
-            res.statusCode = 413;
-            res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ error: 'Callback request body exceeds 64 KiB limit' }));
-            return;
-          }
-          body = serialized;
-          headers.set('content-type', 'application/json');
-        } else {
-          // Preserve form-encoded Content-Type (e.g. from express.urlencoded()) so cross-site
-          // HTML form POSTs can NEVER masquerade as application/json to bypass callback state CSRF checks (MED-07).
-          const params = new URLSearchParams();
-          for (const [k, v] of Object.entries(req.body as Record<string, unknown>)) {
-            if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
-              params.append(k, String(v));
-            } else if (Array.isArray(v)) {
-              for (const item of v) {
-                if (
-                  typeof item === 'string' ||
-                  typeof item === 'number' ||
-                  typeof item === 'boolean'
-                ) {
-                  params.append(k, String(item));
+        if (req.body && typeof req.body === 'object' && !(req.body instanceof Uint8Array)) {
+          const incomingContentType = (headers.get('content-type') ?? '').toLowerCase();
+          if (incomingContentType.includes('application/json')) {
+            const serialized = JSON.stringify(req.body);
+            if (new TextEncoder().encode(serialized).byteLength > MAX_CALLBACK_BODY_BYTES) {
+              res.statusCode = 413;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ error: 'Callback request body exceeds 64 KiB limit' }));
+              return;
+            }
+            body = serialized;
+            headers.set('content-type', 'application/json');
+          } else {
+            // Preserve form-encoded Content-Type (e.g. from express.urlencoded()) so cross-site
+            // HTML form POSTs can NEVER masquerade as application/json to bypass callback state CSRF checks (MED-07).
+            const params = new URLSearchParams();
+            for (const [k, v] of Object.entries(req.body as Record<string, unknown>)) {
+              if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+                params.append(k, String(v));
+              } else if (Array.isArray(v)) {
+                for (const item of v) {
+                  if (
+                    typeof item === 'string' ||
+                    typeof item === 'number' ||
+                    typeof item === 'boolean'
+                  ) {
+                    params.append(k, String(item));
+                  }
                 }
               }
             }
+            const serialized = params.toString();
+            if (new TextEncoder().encode(serialized).byteLength > MAX_CALLBACK_BODY_BYTES) {
+              res.statusCode = 413;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ error: 'Callback request body exceeds 64 KiB limit' }));
+              return;
+            }
+            body = serialized;
+            headers.set('content-type', 'application/x-www-form-urlencoded');
           }
-          const serialized = params.toString();
-          if (new TextEncoder().encode(serialized).byteLength > MAX_CALLBACK_BODY_BYTES) {
+        } else if (typeof req.body === 'string') {
+          if (new TextEncoder().encode(req.body).byteLength > MAX_CALLBACK_BODY_BYTES) {
             res.statusCode = 413;
             res.setHeader('Content-Type', 'application/json');
             res.end(JSON.stringify({ error: 'Callback request body exceeds 64 KiB limit' }));
             return;
           }
-          body = serialized;
-          headers.set('content-type', 'application/x-www-form-urlencoded');
+          body = req.body;
+        } else if (req.body instanceof Uint8Array) {
+          if (req.body.byteLength > MAX_CALLBACK_BODY_BYTES) {
+            res.statusCode = 413;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ error: 'Callback request body exceeds 64 KiB limit' }));
+            return;
+          }
+          body = new TextDecoder().decode(req.body);
+        } else if (req.body === undefined && typeof req.on === 'function') {
+          // INFO-01 (Internal Pentest #11): Allow mounting createExpressMiddleware AHEAD of
+          // express.urlencoded()/express.json() by reading the bounded callback stream directly.
+          const declaredLen = Number(headers.get('content-length') ?? '');
+          if (Number.isFinite(declaredLen) && declaredLen > MAX_CALLBACK_BODY_BYTES) {
+            res.statusCode = 413;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ error: 'Callback request body exceeds 64 KiB limit' }));
+            return;
+          }
+          const rawRead = await new Promise<{ ok: true; text: string } | { ok: false; status: number }>((resolve) => {
+            const chunks: Uint8Array[] = [];
+            let total = 0;
+            let settled = false;
+            const cleanup = () => {
+              req.removeListener?.('data', onData);
+              req.removeListener?.('end', onEnd);
+              req.removeListener?.('error', onErr);
+            };
+            const finish = (outcome: { ok: true; text: string } | { ok: false; status: number }) => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              resolve(outcome);
+            };
+            const onData = (chunk: unknown) => {
+              const bytes =
+                chunk instanceof Uint8Array
+                  ? chunk
+                  : new TextEncoder().encode(typeof chunk === 'string' ? chunk : String(chunk ?? ''));
+              total += bytes.byteLength;
+              if (total > MAX_CALLBACK_BODY_BYTES) {
+                finish({ ok: false, status: 413 });
+                return;
+              }
+              chunks.push(bytes);
+            };
+            const onEnd = () => {
+              const merged = new Uint8Array(total);
+              let offset = 0;
+              for (const c of chunks) {
+                merged.set(c, offset);
+                offset += c.byteLength;
+              }
+              finish({ ok: true, text: new TextDecoder().decode(merged) });
+            };
+            const onErr = () => finish({ ok: false, status: 400 });
+            req.on!('data', onData);
+            req.on!('end', onEnd);
+            req.on!('error', onErr);
+          });
+          if (!rawRead.ok) {
+            res.statusCode = rawRead.status;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(
+              JSON.stringify({
+                error:
+                  rawRead.status === 413
+                    ? 'Callback request body exceeds 64 KiB limit'
+                    : 'Failed to read callback request body',
+              }),
+            );
+            return;
+          }
+          body = rawRead.text;
         }
       }
-      const webReq = new Request(`${proto}://${host}${reqPath}`, {
-        method,
-        headers,
-        ...(body ? { body } : {}),
-      });
+      let webReq: Request;
+      try {
+        webReq = new Request(`${proto}://${host}${rawPathAndQuery}`, {
+          method,
+          headers,
+          ...(body ? { body } : {}),
+        });
+      } catch {
+        res.statusCode = 400;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ error: 'Invalid request host or URL' }));
+        return;
+      }
       const peerIp = req.socket?.remoteAddress ?? req.connection?.remoteAddress ?? req.ip;
       const result = await guard.evaluateRequest(webReq, {
         peerIp,
@@ -3738,7 +4466,15 @@ export function createExpressMiddleware(config: Pass23MiddlewareConfig): Pass23E
         return;
       }
       if (result.clearCookies && result.clearCookies.length > 0) {
-        res.setHeader('set-cookie', result.clearCookies);
+        const existingSetCookie =
+          typeof res.getHeader === 'function' ? res.getHeader('set-cookie') : undefined;
+        const mergedSetCookies: string[] = Array.isArray(existingSetCookie)
+          ? existingSetCookie.map((v) => String(v))
+          : existingSetCookie !== undefined
+            ? [String(existingSetCookie)]
+            : [];
+        mergedSetCookies.push(...result.clearCookies);
+        res.setHeader('set-cookie', mergedSetCookies);
       }
       req.pass23 = result.context;
       next();

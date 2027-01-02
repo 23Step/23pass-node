@@ -7,6 +7,8 @@ import {
   exchangePass23LoginCode,
   fetchPass23LoginUserInfo,
   generatePass23PkcePair,
+  isPass23KycVerifiedClaims,
+  satisfiesPass23LoginStepUp,
   verifyPass23LoginIdToken,
 } from './login.js';
 
@@ -369,5 +371,312 @@ describe('@23pass/node 23Pass Login OIDC + PKCE helpers', () => {
     expect(userinfo.records_match_status).toBe('match');
     expect(userinfo.email).toBe('alice@bank.example.com.au');
     expect(userinfo.email_verified).toBe(true);
+  });
+
+  it('Internal Pentest #5 (MED-15, LOW-12): IdP-only SSO omits country and defaults kyc_strength/kyc_lane to none; id_token enforces 30s skew, iat bounds, and strict typ', async () => {
+    const { privateKey, jwks, kid } = await makeTestOidcKeyPair('oidc-p5');
+    const issuer = 'https://auth.23pass.com';
+    const clientId = 'p23oidc_p5';
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // 1. MED-15: fetchPass23LoginUserInfo for IdP-only SSO (kyc_verified: false) must NOT fabricate country='AU' or kyc_lane='default_id_sms'
+    const ssoUserInfo = await fetchPass23LoginUserInfo({
+      accessToken: 'p23at_idp_only',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            sub: 'p23_sso_only_1',
+            kyc_verified: false,
+            sso_authenticated: true,
+            email: 'staff@acme.com.au',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    });
+    expect(ssoUserInfo.kyc_verified).toBe(false);
+    expect(ssoUserInfo.kyc_strength).toBe('none');
+    expect(ssoUserInfo.kyc_lane).toBe('none');
+    expect(ssoUserInfo.country).toBeUndefined();
+
+    // 2. MED-15: verifyPass23LoginIdToken for IdP-only SSO with missing kyc_lane defaults to 'none'
+    const ssoIdToken = await new SignJWT({
+      kyc_verified: false,
+      kyc_strength: 'none',
+      sso_authenticated: true,
+    })
+      .setProtectedHeader({ alg: 'RS256', typ: 'JWT', kid })
+      .setIssuer(issuer)
+      .setSubject('p23_sso_only_2')
+      .setAudience(clientId)
+      .setIssuedAt(nowSec)
+      .setExpirationTime(nowSec + 600)
+      .sign(privateKey);
+
+    const verifiedSso = await verifyPass23LoginIdToken(ssoIdToken, {
+      clientId,
+      allowIdpOnlySso: true,
+      jwks,
+    });
+    expect(verifiedSso.kyc_verified).toBe(false);
+    expect(verifiedSso.kyc_strength).toBe('none');
+    expect(verifiedSso.kyc_lane).toBe('none');
+
+    // 3. LOW-12: Reject future iat > now + 30, missing/<=0 iat, and unexpected non-JWT typ
+    const futureIatToken = await new SignJWT({ kyc_verified: true, kyc_strength: 'standard', country: 'AU' })
+      .setProtectedHeader({ alg: 'RS256', typ: 'JWT', kid })
+      .setIssuer(issuer)
+      .setSubject('p23_future_iat')
+      .setAudience(clientId)
+      .setIssuedAt(nowSec + 120)
+      .setExpirationTime(nowSec + 600)
+      .sign(privateKey);
+    await expect(verifyPass23LoginIdToken(futureIatToken, { clientId, jwks })).rejects.toThrow(/iat/i);
+
+    const missingIatToken = await new SignJWT({ kyc_verified: true, kyc_strength: 'standard', country: 'AU' })
+      .setProtectedHeader({ alg: 'RS256', typ: 'JWT', kid })
+      .setIssuer(issuer)
+      .setSubject('p23_missing_iat')
+      .setAudience(clientId)
+      .setExpirationTime(nowSec + 600)
+      .sign(privateKey);
+    await expect(verifyPass23LoginIdToken(missingIatToken, { clientId, jwks })).rejects.toThrow(/iat/i);
+
+    for (const badTyp of ['at+jwt', '23pass+sd-jwt', 'dpop+jwt']) {
+      const confusedTok = await new SignJWT({ kyc_verified: true, kyc_strength: 'standard', country: 'AU' })
+        .setProtectedHeader({ alg: 'RS256', typ: badTyp, kid })
+        .setIssuer(issuer)
+        .setSubject('p23_bad_typ')
+        .setAudience(clientId)
+        .setIssuedAt(nowSec)
+        .setExpirationTime(nowSec + 600)
+        .sign(privateKey);
+      await expect(verifyPass23LoginIdToken(confusedTok, { clientId, jwks })).rejects.toThrow(/typ/i);
+    }
+
+    // Within 30s clock tolerance (iat = now + 15) succeeds
+    const slightSkewTok = await new SignJWT({ kyc_verified: true, kyc_strength: 'standard', country: 'AU' })
+      .setProtectedHeader({ alg: 'RS256', typ: 'JWT', kid })
+      .setIssuer(issuer)
+      .setSubject('p23_slight_skew')
+      .setAudience(clientId)
+      .setIssuedAt(nowSec + 15)
+      .setExpirationTime(nowSec + 600)
+      .sign(privateKey);
+    const skewClaims = await verifyPass23LoginIdToken(slightSkewTok, { clientId, jwks });
+    expect(skewClaims.sub).toBe('p23_slight_skew');
+  });
+
+  it('MED-13 (Internal Pentest #11): enforces minStrength unconditionally even when allowIdpOnlySso is true', async () => {
+    const { publicKey, privateKey } = await generateKeyPair('RS256');
+    const pubJwk = await exportJWK(publicKey);
+    const kid = 'kid-med13-login';
+    const jwks = { keys: [{ ...pubJwk, kid, alg: 'RS256', use: 'sig' }] };
+    const issuer = 'https://auth.23pass.com';
+    const clientId = 'p23oidc_med13';
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const idpOnlyToken = await new SignJWT({
+      kyc_verified: false,
+      kyc_strength: 'none',
+      kyc_lane: 'none',
+      sso_authenticated: true,
+      sso_provider: 'okta',
+    })
+      .setProtectedHeader({ alg: 'RS256', typ: 'JWT', kid })
+      .setIssuer(issuer)
+      .setSubject('p23_idp_only_med13')
+      .setAudience(clientId)
+      .setIssuedAt(nowSec)
+      .setExpirationTime(nowSec + 600)
+      .sign(privateKey);
+
+    // Without minStrength, IdP-only SSO is allowed when allowIdpOnlySso=true
+    const allowedNoMin = await verifyPass23LoginIdToken(idpOnlyToken, {
+      clientId,
+      jwks,
+      allowIdpOnlySso: true,
+    });
+    expect(allowedNoMin.kyc_verified).toBe(false);
+    expect(allowedNoMin.sso_authenticated).toBe(true);
+
+    // With minStrength set, IdP-only SSO MUST be rejected instead of bypassing minStrength
+    await expect(
+      verifyPass23LoginIdToken(idpOnlyToken, {
+        clientId,
+        jwks,
+        allowIdpOnlySso: true,
+        minStrength: 'standard',
+      }),
+    ).rejects.toThrow(/strength/i);
+
+    await expect(
+      verifyPass23LoginIdToken(idpOnlyToken, {
+        clientId,
+        jwks,
+        allowIdpOnlySso: true,
+        minStrength: 'lite',
+      }),
+    ).rejects.toThrow(/strength/i);
+  });
+
+  it('supports socialProvider URL hints, allowSocialLogin verification, step-up enforcement, and Workers-safe default fetch', async () => {
+    const req = await createPass23LoginRequest({
+      clientId: 'p23oidc_social',
+      redirectUri: 'https://23security.io/api/auth/callback',
+      prompt: 'select_account',
+      socialProvider: 'github',
+    });
+    const parsedUrl = new URL(req.authorizeUrl);
+    expect(parsedUrl.searchParams.get('social_provider')).toBe('github');
+    expect(parsedUrl.searchParams.get('prompt')).toBe('select_account');
+
+    expect(() =>
+      buildPass23LoginUrl({
+        clientId: 'p23oidc_social',
+        redirectUri: 'https://23security.io/api/auth/callback',
+        codeChallenge: req.codeChallenge,
+        state: req.state,
+        socialProvider: 'invalid-provider' as never,
+      }),
+    ).toThrow(/socialProvider/i);
+
+    const { privateKey, jwks, kid } = await makeTestOidcKeyPair('oidc-social-1');
+    const issuer = 'https://auth.23pass.com';
+    const clientId = 'p23oidc_social';
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const socialToken = await new SignJWT({
+      kyc_verified: false,
+      kyc_strength: 'none',
+      kyc_lane: 'social_google',
+      acr: 'urn:23pass:social:google',
+      social_provider: 'google',
+      email: 'alice@example.com',
+      email_verified: true,
+      name: 'Alice Social',
+    })
+      .setProtectedHeader({ alg: 'RS256', typ: 'JWT', kid })
+      .setIssuer(issuer)
+      .setSubject('p23_social_alice')
+      .setAudience(clientId)
+      .setIssuedAt(nowSec)
+      .setExpirationTime(nowSec + 600)
+      .sign(privateKey);
+
+    // Rejected by default when allowSocialLogin is omitted/false
+    await expect(
+      verifyPass23LoginIdToken(socialToken, { clientId, jwks }),
+    ).rejects.toThrow(/kyc_verified/i);
+
+    // Accepted when allowSocialLogin=true and exposes social_provider
+    const socialClaims = await verifyPass23LoginIdToken(socialToken, {
+      clientId,
+      jwks,
+      allowSocialLogin: true,
+    });
+    expect(socialClaims.kyc_verified).toBe(false);
+    expect(socialClaims.kyc_strength).toBe('none');
+    expect(socialClaims.social_provider).toBe('google');
+    expect(socialClaims.email).toBe('alice@example.com');
+    expect(isPass23KycVerifiedClaims(socialClaims)).toBe(false);
+    expect(satisfiesPass23LoginStepUp(socialClaims)).toBe(false);
+
+    // Never weakens minStrength or requireHardwareKey when set alongside allowSocialLogin
+    await expect(
+      verifyPass23LoginIdToken(socialToken, {
+        clientId,
+        jwks,
+        allowSocialLogin: true,
+        minStrength: 'lite',
+      }),
+    ).rejects.toThrow(/strength/i);
+
+    await expect(
+      verifyPass23LoginIdToken(socialToken, {
+        clientId,
+        jwks,
+        allowSocialLogin: true,
+        requireHardwareKey: true,
+      }),
+    ).rejects.toThrow(/hardware_key_verified/i);
+
+    // Unverified social email is rejected even when allowSocialLogin=true
+    const unverifiedEmailToken = await new SignJWT({
+      kyc_verified: false,
+      kyc_strength: 'none',
+      kyc_lane: 'social_github',
+      social_provider: 'github',
+      email: 'unverified@example.com',
+      email_verified: false,
+    })
+      .setProtectedHeader({ alg: 'RS256', typ: 'JWT', kid })
+      .setIssuer(issuer)
+      .setSubject('p23_social_unverified')
+      .setAudience(clientId)
+      .setIssuedAt(nowSec)
+      .setExpirationTime(nowSec + 600)
+      .sign(privateKey);
+
+    await expect(
+      verifyPass23LoginIdToken(unverifiedEmailToken, {
+        clientId,
+        jwks,
+        allowSocialLogin: true,
+      }),
+    ).rejects.toThrow(/verified email/i);
+
+    // Fallback parsing from kyc_lane / acr when social_provider claim is omitted
+    const laneOnlyToken = await new SignJWT({
+      kyc_verified: false,
+      kyc_strength: 'none',
+      kyc_lane: 'social_microsoft',
+      email: 'bob@example.com',
+      email_verified: true,
+    })
+      .setProtectedHeader({ alg: 'RS256', typ: 'JWT', kid })
+      .setIssuer(issuer)
+      .setSubject('p23_social_ms')
+      .setAudience(clientId)
+      .setIssuedAt(nowSec)
+      .setExpirationTime(nowSec + 600)
+      .sign(privateKey);
+
+    const laneClaims = await verifyPass23LoginIdToken(laneOnlyToken, {
+      clientId,
+      jwks,
+      allowSocialLogin: true,
+    });
+    expect(laneClaims.social_provider).toBe('microsoft');
+
+    // Step-up helper accepts KYC-verified claims and enforces strength + hardware key
+    const kycClaims = {
+      kyc_verified: true,
+      kyc_strength: 'standard' as const,
+      hardware_key_verified: false,
+    };
+    expect(isPass23KycVerifiedClaims(kycClaims)).toBe(true);
+    expect(satisfiesPass23LoginStepUp(kycClaims, { minStrength: 'standard' })).toBe(true);
+    expect(satisfiesPass23LoginStepUp(kycClaims, { minStrength: 'strong' })).toBe(false);
+    expect(satisfiesPass23LoginStepUp(kycClaims, { requireHardwareKey: true })).toBe(false);
+
+    // fetchPass23LoginUserInfo exposes social_provider
+    const ui = await fetchPass23LoginUserInfo({
+      accessToken: 'at_social_test',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            sub: 'p23_social_alice',
+            kyc_verified: false,
+            kyc_strength: 'none',
+            kyc_lane: 'social_google',
+            social_provider: 'google',
+            email: 'alice@example.com',
+            email_verified: true,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    });
+    expect(ui.social_provider).toBe('google');
+    expect(ui.kyc_verified).toBe(false);
   });
 });
