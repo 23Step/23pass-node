@@ -7,7 +7,11 @@ export type Pass23IdentityDocumentType =
   | 'au_passport'
   | 'au_photo_card'
   | 'au_immicard'
-  | 'global_passport';
+  | 'global_passport'
+  | 'global_national_id'
+  | 'us_ca_driver_licence'
+  | 'uk_driver_licence'
+  | 'nz_driver_licence';
 
 export interface Pass23IdentityDvsConsent {
   version: string;
@@ -254,6 +258,8 @@ function resolveApiBase(apiOrigin?: string): string {
   return validateOutboundOrigin(apiOrigin || DEFAULT_IDENTITY_API_ORIGIN, '23Pass Identity apiOrigin');
 }
 
+const defaultFetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
+
 async function identityApiRequest<T>(
   path: string,
   init: RequestInit,
@@ -263,7 +269,7 @@ async function identityApiRequest<T>(
   if (!secretKey) {
     throw new Error('23Pass Identity requires a non-empty secretKey');
   }
-  const fetchFn = options.fetchImpl ?? fetch;
+  const fetchFn = options.fetchImpl ?? defaultFetch;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), 10_000) : null;
   let res: Response;

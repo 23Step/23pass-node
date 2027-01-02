@@ -8183,4 +8183,94 @@ describe('@23pass/node Route Guard Middleware & Action Guard Verifier', () => {
     expect(streamReadAttempted).toBe(false);
     expect([400, 401]).toContain(status);
   });
+
+  it('never triggers Cloudflare Workers Illegal invocation when globalThis.fetch enforces global receiver', async () => {
+    const origFetch = globalThis.fetch;
+    const calls: string[] = [];
+    // Simulate workerd's strict receiver check on globalThis.fetch
+    globalThis.fetch = function strictWorkerFetch(
+      this: unknown,
+      input: RequestInfo | URL,
+      _init?: RequestInit,
+    ): Promise<Response> {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError('Illegal invocation');
+      }
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      calls.push(url);
+      if (url.endsWith('/api/v1/metrics')) {
+        return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+      }
+      if (url.includes('/api/v1/policy')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              version: 1,
+              site_key: 'pk_live_workers_strict',
+              hostname: 'workers-strict.example.com',
+              display_name: 'Workers Strict',
+              status: 'active',
+              mode: 'monitor',
+              route_strategy: 'protect_all',
+              protected_routes: [],
+              gate_policy: 'all_traffic',
+              min_identity_strength: 'standard',
+              session_ttl_days: 30,
+              block_au_vpns: true,
+              allow_verified_bots: true,
+              fail_open: false,
+              allowed_bot_categories: [],
+              bypass_paths: [],
+              ip_allowlist: [],
+              auth_origin: 'https://auth.23pass.com',
+              jwks: { keys: [] },
+              revoked_users: {},
+              au_vpn_asns: [],
+              updated_at: new Date().toISOString(),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({ valid: true }), { status: 200 }));
+    } as typeof fetch;
+
+    try {
+      const guard = new Pass23Guard({
+        siteKey: 'pk_live_workers_strict',
+        secretKey: 'sk_live_workers_strict_secret_key_0123456789',
+        authOrigin: 'https://auth.23pass.com',
+        trustedGeoProvider: 'cloudflare',
+        reportMetrics: true,
+        metricsFlushThreshold: 1,
+        metricsFlushIntervalMs: 0,
+      });
+
+      const pending: Promise<unknown>[] = [];
+      const res = await guard.evaluateRequest(
+        makeCfRequest(
+          'https://workers-strict.example.com/portal',
+          undefined,
+          { country: 'AU', asn: 1221 },
+        ),
+        { waitUntil: (p) => pending.push(p) },
+      );
+      expect(res.action).toBe('allow');
+      await Promise.all(pending);
+      await guard.flushMetrics();
+
+      expect(calls.some((u) => u.includes('/api/v1/policy'))).toBe(true);
+      expect(calls.some((u) => u.endsWith('/api/v1/metrics'))).toBe(true);
+
+      const verified = await verifyPass23Token({
+        secretKey: 'sk_live_workers_strict_secret_key_0123456789',
+        token: 'tok_strict',
+        authOrigin: 'https://auth.23pass.com',
+      });
+      expect(verified.valid).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
+

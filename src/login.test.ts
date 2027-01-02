@@ -7,6 +7,8 @@ import {
   exchangePass23LoginCode,
   fetchPass23LoginUserInfo,
   generatePass23PkcePair,
+  isPass23KycVerifiedClaims,
+  satisfiesPass23LoginStepUp,
   verifyPass23LoginIdToken,
 } from './login.js';
 
@@ -515,5 +517,166 @@ describe('@23pass/node 23Pass Login OIDC + PKCE helpers', () => {
         minStrength: 'lite',
       }),
     ).rejects.toThrow(/strength/i);
+  });
+
+  it('supports socialProvider URL hints, allowSocialLogin verification, step-up enforcement, and Workers-safe default fetch', async () => {
+    const req = await createPass23LoginRequest({
+      clientId: 'p23oidc_social',
+      redirectUri: 'https://23security.io/api/auth/callback',
+      prompt: 'select_account',
+      socialProvider: 'github',
+    });
+    const parsedUrl = new URL(req.authorizeUrl);
+    expect(parsedUrl.searchParams.get('social_provider')).toBe('github');
+    expect(parsedUrl.searchParams.get('prompt')).toBe('select_account');
+
+    expect(() =>
+      buildPass23LoginUrl({
+        clientId: 'p23oidc_social',
+        redirectUri: 'https://23security.io/api/auth/callback',
+        codeChallenge: req.codeChallenge,
+        state: req.state,
+        socialProvider: 'invalid-provider' as never,
+      }),
+    ).toThrow(/socialProvider/i);
+
+    const { privateKey, jwks, kid } = await makeTestOidcKeyPair('oidc-social-1');
+    const issuer = 'https://auth.23pass.com';
+    const clientId = 'p23oidc_social';
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const socialToken = await new SignJWT({
+      kyc_verified: false,
+      kyc_strength: 'none',
+      kyc_lane: 'social_google',
+      acr: 'urn:23pass:social:google',
+      social_provider: 'google',
+      email: 'alice@example.com',
+      email_verified: true,
+      name: 'Alice Social',
+    })
+      .setProtectedHeader({ alg: 'RS256', typ: 'JWT', kid })
+      .setIssuer(issuer)
+      .setSubject('p23_social_alice')
+      .setAudience(clientId)
+      .setIssuedAt(nowSec)
+      .setExpirationTime(nowSec + 600)
+      .sign(privateKey);
+
+    // Rejected by default when allowSocialLogin is omitted/false
+    await expect(
+      verifyPass23LoginIdToken(socialToken, { clientId, jwks }),
+    ).rejects.toThrow(/kyc_verified/i);
+
+    // Accepted when allowSocialLogin=true and exposes social_provider
+    const socialClaims = await verifyPass23LoginIdToken(socialToken, {
+      clientId,
+      jwks,
+      allowSocialLogin: true,
+    });
+    expect(socialClaims.kyc_verified).toBe(false);
+    expect(socialClaims.kyc_strength).toBe('none');
+    expect(socialClaims.social_provider).toBe('google');
+    expect(socialClaims.email).toBe('alice@example.com');
+    expect(isPass23KycVerifiedClaims(socialClaims)).toBe(false);
+    expect(satisfiesPass23LoginStepUp(socialClaims)).toBe(false);
+
+    // Never weakens minStrength or requireHardwareKey when set alongside allowSocialLogin
+    await expect(
+      verifyPass23LoginIdToken(socialToken, {
+        clientId,
+        jwks,
+        allowSocialLogin: true,
+        minStrength: 'lite',
+      }),
+    ).rejects.toThrow(/strength/i);
+
+    await expect(
+      verifyPass23LoginIdToken(socialToken, {
+        clientId,
+        jwks,
+        allowSocialLogin: true,
+        requireHardwareKey: true,
+      }),
+    ).rejects.toThrow(/hardware_key_verified/i);
+
+    // Unverified social email is rejected even when allowSocialLogin=true
+    const unverifiedEmailToken = await new SignJWT({
+      kyc_verified: false,
+      kyc_strength: 'none',
+      kyc_lane: 'social_github',
+      social_provider: 'github',
+      email: 'unverified@example.com',
+      email_verified: false,
+    })
+      .setProtectedHeader({ alg: 'RS256', typ: 'JWT', kid })
+      .setIssuer(issuer)
+      .setSubject('p23_social_unverified')
+      .setAudience(clientId)
+      .setIssuedAt(nowSec)
+      .setExpirationTime(nowSec + 600)
+      .sign(privateKey);
+
+    await expect(
+      verifyPass23LoginIdToken(unverifiedEmailToken, {
+        clientId,
+        jwks,
+        allowSocialLogin: true,
+      }),
+    ).rejects.toThrow(/verified email/i);
+
+    // Fallback parsing from kyc_lane / acr when social_provider claim is omitted
+    const laneOnlyToken = await new SignJWT({
+      kyc_verified: false,
+      kyc_strength: 'none',
+      kyc_lane: 'social_microsoft',
+      email: 'bob@example.com',
+      email_verified: true,
+    })
+      .setProtectedHeader({ alg: 'RS256', typ: 'JWT', kid })
+      .setIssuer(issuer)
+      .setSubject('p23_social_ms')
+      .setAudience(clientId)
+      .setIssuedAt(nowSec)
+      .setExpirationTime(nowSec + 600)
+      .sign(privateKey);
+
+    const laneClaims = await verifyPass23LoginIdToken(laneOnlyToken, {
+      clientId,
+      jwks,
+      allowSocialLogin: true,
+    });
+    expect(laneClaims.social_provider).toBe('microsoft');
+
+    // Step-up helper accepts KYC-verified claims and enforces strength + hardware key
+    const kycClaims = {
+      kyc_verified: true,
+      kyc_strength: 'standard' as const,
+      hardware_key_verified: false,
+    };
+    expect(isPass23KycVerifiedClaims(kycClaims)).toBe(true);
+    expect(satisfiesPass23LoginStepUp(kycClaims, { minStrength: 'standard' })).toBe(true);
+    expect(satisfiesPass23LoginStepUp(kycClaims, { minStrength: 'strong' })).toBe(false);
+    expect(satisfiesPass23LoginStepUp(kycClaims, { requireHardwareKey: true })).toBe(false);
+
+    // fetchPass23LoginUserInfo exposes social_provider
+    const ui = await fetchPass23LoginUserInfo({
+      accessToken: 'at_social_test',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            sub: 'p23_social_alice',
+            kyc_verified: false,
+            kyc_strength: 'none',
+            kyc_lane: 'social_google',
+            social_provider: 'google',
+            email: 'alice@example.com',
+            email_verified: true,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    });
+    expect(ui.social_provider).toBe('google');
+    expect(ui.kyc_verified).toBe(false);
   });
 });

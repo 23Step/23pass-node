@@ -188,6 +188,8 @@ export {
   exchangePass23LoginCode,
   fetchPass23LoginUserInfo,
   generatePass23PkcePair,
+  isPass23KycVerifiedClaims,
+  satisfiesPass23LoginStepUp,
   verifyPass23LoginIdToken,
   type BuildPass23LoginUrlOptions,
   type CreatePass23LoginRequestOptions,
@@ -195,9 +197,11 @@ export {
   type FetchPass23LoginUserInfoOptions,
   type Pass23LoginClaims,
   type Pass23LoginRequest,
+  type Pass23LoginStepUpOptions,
   type Pass23LoginTokenResult,
   type Pass23LoginUserInfo,
   type Pass23PkcePair,
+  type Pass23SocialProvider,
   type VerifyPass23LoginIdTokenOptions,
 } from './login.js';
 export {
@@ -1278,6 +1282,12 @@ function rememberVerifyFailOpen(cacheKey: string, value: boolean): void {
 }
 
 /**
+ * Invokes `globalThis.fetch` without binding to a class instance receiver so Cloudflare Workers
+ * (`workerd`) never throws `TypeError: Illegal invocation`.
+ */
+const defaultFetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
+
+/**
  * Action Guard server-side helper: verifies a one-time `23pass_token` submitted by the browser SDK
  * against `POST https://auth.23pass.com/api/v1/verify` with zero local crypto setup.
  */
@@ -1290,7 +1300,7 @@ export async function verifyPass23Token(
   }
   const token = (input.token ?? '').trim();
   const authOrigin = normalizeOrigin(input.authOrigin);
-  const fetchImpl = input.fetchImpl ?? fetch;
+  const fetchImpl = input.fetchImpl ?? defaultFetch;
   const timeoutMs = input.timeoutMs ?? 3000;
   const cacheKey = `${authOrigin}:${secretKey}`;
   const effectiveFailOpen =
@@ -1725,7 +1735,7 @@ export class Pass23Guard {
     this.config = config;
     this.authOrigin = normalizeOrigin(config.authOrigin);
     this.cookieSecret = config.cookieSecret || config.secretKey;
-    this.fetchImpl = config.fetchImpl ?? fetch;
+    this.fetchImpl = config.fetchImpl ?? defaultFetch;
     this.syncIntervalMs = config.policySyncIntervalMs ?? POLICY_SYNC_DEFAULT_INTERVAL_MS;
     this.fetchTimeoutMs = config.policyFetchTimeoutMs ?? 2000;
     this.geoLookupTimeoutMs = config.geoLookupTimeoutMs ?? DEFAULT_GEO_LOOKUP_TIMEOUT_MS;
@@ -2714,7 +2724,8 @@ export class Pass23Guard {
             (timer as NodeJS.Timeout).unref();
           }
         }
-        const res = await this.fetchImpl(`${targetOrigin}/api/v1/metrics`, {
+        const fetchFn = this.fetchImpl;
+        const res = await fetchFn(`${targetOrigin}/api/v1/metrics`, {
           method: 'POST',
           redirect: 'manual',
           headers: {
@@ -4013,7 +4024,7 @@ export function createCloudflareWorkerHandler<Env = Record<string, unknown>>(
   options: CloudflareWorkerHandlerOptions<Env>,
 ): CloudflareWorkerHandler<Env> {
   const guardCache = new Map<string, CachedGuardEntry>();
-  const upstreamFetch = options.fetchImpl ?? fetch;
+  const upstreamFetch = options.fetchImpl ?? defaultFetch;
 
   return {
     async fetch(
